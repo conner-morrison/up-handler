@@ -1,0 +1,123 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Up Handler Settings</title>
+<link rel="icon" href="icons/icon32.png">
+<style>
+  :root { --accent: #ffc107; --ink: #1d1d1f; --muted: #666; --line: #e3e3e3; }
+  body { margin: 0; font: 14px/1.5 -apple-system, system-ui, sans-serif; color: var(--ink); background: #f6f6f7; }
+  header { display: flex; align-items: center; gap: 10px; padding: 14px 24px; background: var(--accent); }
+  header img { width: 32px; height: 32px; }
+  header h1 { font-size: 18px; margin: 0; }
+  main { max-width: 720px; margin: 24px auto; padding: 0 16px; display: grid; gap: 20px; }
+  section { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; }
+  h2 { font-size: 16px; margin: 0 0 4px; }
+  .muted { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
+  label { display: block; font-size: 12px; font-weight: 600; color: var(--muted); margin: 10px 0 4px; }
+  input { width: 100%; box-sizing: border-box; padding: 8px 10px; border: 1px solid #ccc; border-radius: 8px; font-size: 13px; }
+  input:disabled { background: #f3f3f3; color: #888; }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 14px; }
+  button { padding: 8px 16px; border: 1px solid #ccc; border-radius: 8px; background: #f6f6f6; font-weight: 600; cursor: pointer; }
+  button.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+  button:disabled { opacity: .4; cursor: default; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 10px; font-size: 12px; font-weight: 700; background: #e0e0e0; }
+  .badge.requesting, .badge.pending, .badge.waiting_channel { background: #fff3cd; color: #8a6100; }
+  .badge.ready { background: #2e7d32; color: #fff; }
+  .badge.rejected, .badge.error { background: #c62828; color: #fff; }
+  .status { display: flex; align-items: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+  .fp { font: 600 13px ui-monospace, Menlo, monospace; background: #f3f3f3; padding: 2px 8px; border-radius: 6px; }
+  ol.steps { display: flex; gap: 6px; padding: 0; margin: 14px 0 0; list-style: none; font-size: 12px; flex-wrap: wrap; }
+  ol.steps li { padding: 4px 10px; border-radius: 12px; background: #f0f0f0; color: #999; }
+  ol.steps li.done { background: #e8f5e9; color: #2e7d32; }
+  ol.steps li.now { background: #fff3cd; color: #8a6100; font-weight: 700; }
+  #reglog { margin-top: 14px; max-height: 220px; overflow-y: auto; background: #111; color: #ddd; font: 12px/1.5 ui-monospace, Menlo, monospace; padding: 8px 10px; border-radius: 8px; white-space: pre-wrap; word-break: break-word; }
+  #reglog:empty::before { content: 'No registration activity yet.'; color: #777; }
+  #reglog .error { color: #ff8a80; }
+  .saved { color: #2e7d32; font-size: 13px; }
+  label.check { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--ink); margin-top: 6px; }
+  label.check input { width: auto; }
+  select { padding: 8px 10px; border: 1px solid #ccc; border-radius: 8px; font-size: 13px; background: #fff; }
+</style>
+</head>
+<body>
+<header>
+  <img src="icons/icon32.png" alt="">
+  <h1>Up Handler Settings</h1>
+</header>
+<main>
+  <section>
+    <h2>Server registration</h2>
+    <p class="muted">The extension cannot run until this device is approved on the relay server and a channel is allocated to it.</p>
+    <label for="server">Server URL</label>
+    <input id="server">
+    <label for="name">Worker name (shown to the approver)</label>
+    <input id="name">
+    <div class="row">
+      <button id="register" class="primary">Register</button>
+      <button id="reset">Reset</button>
+    </div>
+    <div class="status">
+      <span>Status:</span> <span id="badge" class="badge">unregistered</span>
+      <span id="fpwrap" hidden>Fingerprint <span id="fp" class="fp"></span> — compare it with the one in the relay console before approving.</span>
+    </div>
+    <ol class="steps" id="steps">
+      <li data-s="requesting">1. Request sent</li>
+      <li data-s="pending">2. Waiting for approval</li>
+      <li data-s="waiting_channel">3. Waiting for channel</li>
+      <li data-s="ready">4. Ready</li>
+    </ol>
+    <div id="reglog"></div>
+  </section>
+
+  <section>
+    <h2>Telegram alerts</h2>
+    <p class="muted">Alerts are sent to this chat, headed with the extension's name: when a proposal can't be afforded, and after sending when the Connects left get low (the run then pauses).</p>
+    <label for="tgchat">Chat ID</label>
+    <input id="tgchat" placeholder="8401438560">
+    <label for="tgtoken">Bot token <span id="tgstate"></span></label>
+    <input id="tgtoken" type="password" placeholder="123456:AA…">
+    <label class="check"><input id="conncheck" type="checkbox"> Connects check: after sending, alert and pause when fewer than <input id="lowconn" type="number" min="0" step="1" style="max-width:90px;margin:0 4px"> are left</label>
+    <p class="muted" style="margin-top:6px">Unchecked: it keeps bidding and only alerts and pauses when fewer than 30 are left.</p>
+    <div class="row">
+      <button id="tgsave" class="primary">Save</button>
+      <button id="tgtest">Send test</button>
+      <span id="tgsaved" class="saved"></span>
+    </div>
+  </section>
+
+  <section>
+    <h2>Applying</h2>
+    <p class="muted">On Run, the extension works through the jobs received from the channel: opens the job, clicks Apply now, checks Connects, fills the rate or bid, the cover letter and the screening answers, and sets "rate increase" to Never on hourly jobs.</p>
+    <label class="check"><input id="autosend" type="checkbox"> Send proposals automatically (spends Connects)</label>
+    <p class="muted" style="margin-top:6px">Off: it stops at "Send for N Connects" and pauses so you can review. Resume moves on to the next job.</p>
+  </section>
+
+  <section>
+    <h2>Browsing behaviour</h2>
+    <p class="muted">Human-like browsing: curved pointer movement with a slight tremble, uneven scrolling, typing at a varying pace, and random pauses and short breaks between steps.</p>
+    <label class="check"><input id="human" type="checkbox"> Human-like browsing</label>
+    <label for="speed">Pace</label>
+    <select id="speed">
+      <option value="0.6">Brisk</option>
+      <option value="1">Normal</option>
+      <option value="1.6">Relaxed</option>
+    </select>
+    <div class="row"><span id="humansaved" class="saved"></span></div>
+  </section>
+
+  <section>
+    <h2>AI image analysis</h2>
+    <p class="muted">With no key, screenshots go to the local bridge for analysis. With a key, they go straight to the Anthropic API.</p>
+    <label for="apikey">Anthropic API key <span id="keystate"></span></label>
+    <input id="apikey" type="password" placeholder="sk-ant-…">
+    <div class="row">
+      <button id="savekey" class="primary">Save key</button>
+      <button id="clearkey">Clear</button>
+      <span id="keysaved" class="saved"></span>
+    </div>
+  </section>
+</main>
+<script src="settings.js"></script>
+</body>
+</html>

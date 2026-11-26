@@ -1,0 +1,21 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Bridge runtime data: screenshots, page text, job messages, logs
+bridge/data/
+
+# Packed extension builds and signing keys
+*.crx
+*.pem
+*.zip
+
+# Python
+__pycache__/
+*.pyc
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
