@@ -15,6 +15,21 @@ the visible label of the element.
   "Send a proposal for: N Connects", "Available Connects: N", About the client,
   Activity on this job (bid range median/low/mid/high, Proposals, Invites, Interviews,
   Offers, Hires, Last viewed by client), Job link + Copy link.
+- Job created time: "Posted N units ago" (under the title) subtracted from the client's current
+  local time (About the client: "<City><h:mm AM/PM>") gives the creation date/time in the client's
+  zone; the client's UTC offset = their clock − UTC now (rounded to 15 min). Precision is the unit
+  of the "ago" text (Upwork rounds down: "5 hours ago" = 5–6 h).
+- Activity on this job rows: Bid range, Proposals (N), Invites (N), Interviews (N), Offers (N),
+  Hires (N). Proposals, Invites and Offers have a down-arrow toggle (button
+  data-test="proposals-insights-v2-job-activity-section-toggle", data-ev-label proposals|invites|offers).
+  Opened Proposals: "<n> unopened / <n> opened / <n> shortlisted / <n> archived" + applicant stats.
+  Opened Invites: "Sent:n Pending:n Accepted:n Declined:n".
+- Drop rules (user's): shortlisted > 0 → drop; interviews > 0 and invites = 0 → drop;
+  interviews > 0 and interviews > accepted invites → drop.
+
+### Private job — same URL, "Access denied" page
+Instead of the post, Upwork shows "Access denied — This job is private. Only freelancers invited
+by client can view this job." No title, client, Activity or Apply now. → **drop** (no bid).
 
 ### Apply form — `/nx/proposals/job/~<jobId>/apply/` ("Submit a proposal")
 Order: Proposal settings (Connects cost) → Job details → Skills → **Terms** →
@@ -67,12 +82,56 @@ Edit mode (same URL): buttons become **Save** / **Cancel**; only rate (`#step-ra
 "Required for proposal" is 0 Connects (already paid).
 
 ## Applying from channel messages
+Whole pipeline (user, 2026-11-27): 1 save jobs from the server in the queue → 2 bid or no bid
+(save the created time here) → 3 drop or apply (decision) → 4 boost or no → 5 boost timeset →
+apply/send (bid) → 6 keep handling queued jobs one by one → 7 at boost time, boost confirm →
+8 Telegram alert (Settings opens on the Queue tab, focused on that job) → 9 updated by a person
+(Handle / Done / Boosted?) → 10 keep running. Steps 4–5 run before Apply so a dropped job spends no
+Connects (user confirmed this order).
+
 Messages in #Upwork_bid carry body {url, title, budget {amount, type}, proposal, screening_answers}.
+Each message goes through four stages, named by the user:
+1. **Bid or no bid**: open the job, read it (created time, Activity), apply the drop rules. The job
+   is skipped or dropped here, or moves on.
+2. **Boost or no**: if the client's total spent is under $10K, open the freelancer name links in
+   "Client's recent history" (same tab, `/freelancers/~<id>/`), at most 5, reading each profile's
+   header and stats. A freelancer is *new* with the Rising Talent badge or 5 or fewer total jobs.
+   All opened profiles new → **drop**. Every non-new one from India, Pakistan or the Philippines →
+   Telegram "Odd job." and pause (Resume carries on bidding). Otherwise go on.
+3. **Boost timeset**: no page actions. From the job's created time in the client's clock (and the
+   server's `client_new` flag): new client → A, 45 min after created. Otherwise by created time
+   [from, to): 03:00–07:00 B → 07:40 · 07:00–08:30 C → 12:00 · 08:30–11:00 D → 11:30 ·
+   11:00–12:30 E → 13:20 · 12:30–13:00 F → 16:30 · 13:00–15:30 G → 16:00 · 15:30–16:00 H → +45 min ·
+   16:00–17:00 I → 20:15 · 17:00–19:30 J → 20:15 · 19:30–22:30 K → 23:00 · 22:30–23:30 L → +45 min ·
+   23:30–03:00 M → the coming 04:00. Boost times are client time, shown in JST in the Queue tab.
+   A sent job with a boost time stays in the Queue. When the time comes (while running) the
+   **boost confirm** flow checks it before any alert, one step at a time: open the job → same Activity drop rules
+   (shortlisted, interviews/invites) → total proposals (unopened+opened+shortlisted+archived) under
+   30 → open Proposals and offers → in Active proposals, or "Viewed by client" in Submitted → open
+   the proposal → Edit proposal → top boost bid over 300 → Cancel (never Save / Set bid). Any of
+   these → no boost, moved to History. All passed → Telegram "Boost now" and a **Handle** button
+   on the Queue card. Handle → the run pauses, the popup shows **Boosted?** instead of Resume, the
+   card shows **Done**. Boosted? → run resumes, job stays in the Queue marked "Boost skipped", no
+   buttons. Done → run resumes; boost time unchanged since Handle = boosted (to History); changed =
+   buttons removed, job stays with the new time (boost confirm runs again then). No alert at the
+   boost time itself.
+4. **Bid**: everything from clicking Apply now up to Send. Before sending, read "Boost your
+   proposal": no section, or the top (1st place) boost bid over 300 Connects → no boost (the job goes
+   to History once sent). Top bid 200–300 → boost right after sending (alert at once). Under 200 →
+   the boost timeset time stands. A time set by hand in the Queue is the real boost time (cleared by hand = no boost); no rule overrides it.
+
 Flow per message: open job → Apply now → wait for form → Connects check → fill (hourly: rate =
 budget.amount, rate increase Never; fixed: By project, bid = budget.amount, duration from the job
 page) → cover letter = proposal, answers in order → verify → Send only with auto-send on.
 Text boxes are plain text: `**bold**` in a proposal is converted to Unicode sans-serif bold
 letters (𝗹𝗶𝗸𝗲 𝘁𝗵𝗶𝘀) before it is put in, so it shows bold instead of with asterisks.
+
+## Exceptions
+- Closed job (same /jobs/~id URL): red banner and heading "This job is no longer available." over
+  the post; no Apply now / Connects. Not a usable job → **drop** (created time is still saved first).
+- Login page, logged-out header (Log in / Sign up) or a "verify you are human" check (Cloudflare
+  "Just a moment...", Turnstile, reCAPTCHA, hCaptcha) after opening a page → Telegram
+  "Login / human check"; while running, pause until a person resumes, then open the page again.
 
 ## Safety
 - Never click: Send for N Connects, Withdraw proposal, Save (edit mode), Set bid, or the

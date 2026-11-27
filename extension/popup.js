@@ -23,17 +23,18 @@ function render(s, reg, q) {
   $('regtext').textContent = reg.state === 'ready' && reg.channels.length ? `${text} · #${reg.channels.join(', #')}` : text;
   $('reg').className = cls;
   $('linked').textContent = s.linkedTabId != null ? `Linked: #${s.linkedTabId} — ${s.linkedTitle}` : 'No tab linked';
-  $('queue').textContent = `Job queue: ${q.new} waiting · ${q.ready} ready for review · ${q.sent} sent · ${q.failed + q.skipped} failed/skipped${s.autoSend ? ' · auto-send ON' : ''}`;
+  $('queue').textContent = `Job queue: ${q.new} waiting · ${q.ready} ready for review · ${q.sent} sent · ${q.dropped} dropped · ${q.failed + q.skipped} failed/skipped${s.autoSend ? ' · auto-send ON' : ''}`;
   $('status').innerHTML = `Status: <b>${s.status}</b>${s.step ? ' — ' + s.step : ''}`;
-  const busy = s.status === 'running' || s.status === 'paused';
+  const busy = ['running', 'paused', 'teaching'].includes(s.status);
+  $('teach').disabled = busy || s.linkedTabId == null;
   $('run').disabled = busy || s.linkedTabId == null || reg.state !== 'ready';
   $('run').title = reg.state !== 'ready' ? 'Register in Settings first' : '';
   $('pause').disabled = s.status !== 'running';
   $('resume').disabled = s.status !== 'paused';
-  const special = s.status === 'paused' && { lowConnects: ['Still bid', 'stillBid'], noConnects: ['Charged?', 'charged'] }[s.pauseReason];
+  const special = s.status === 'paused' && { lowConnects: ['Still bid', 'stillBid'], noConnects: ['Charged?', 'charged'], boosting: ['Boosted?', 'boostSkipped'] }[s.pauseReason];
   $('resume').textContent = special ? special[0] : 'Resume';
   $('resume').dataset.action = special ? special[1] : 'resume';
-  $('resume').title = special ? (special[1] === 'stillBid' ? 'Turn the Connects check off and keep bidding' : 'Turn the Connects check back on and carry on') : '';
+  $('resume').title = special ? { stillBid: 'Turn the Connects check off and keep bidding', charged: 'Turn the Connects check back on and carry on', boostSkipped: 'Mark the boost as skipped and carry on' }[special[1]] : '';
   $('stop').disabled = !busy;
 }
 
@@ -54,6 +55,7 @@ $('link').onclick = async () => {
   send('link', { tab: { id: tab.id, title: tab.title } });
 };
 $('run').onclick = () => send('run');
+$('teach').onclick = () => send('teach');
 $('pause').onclick = () => send('pause');
 $('resume').onclick = () => send($('resume').dataset.action || 'resume');
 $('stop').onclick = () => send('stop');

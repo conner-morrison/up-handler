@@ -35,6 +35,7 @@
     else if (/^\/nx\/proposals\/?$/.test(p)) page = 'proposals_list';
     else if (/^\/nx\/proposals\/\d+/.test(p)) page = 'proposal';
     else if (/\/jobs\/(.*_)?~0/.test(p)) page = 'job';
+    else if (/^\/freelancers\//.test(p)) page = 'profile';
 
     let jobType = null;
     if (page === 'apply') {
@@ -96,10 +97,75 @@
     return a;
   }
 
+  // ---------- job created time ----------
+  // "Posted 3 hours ago" + the client's local time ("Southampton 9:23 PM") → when the job was
+  // created, in the client's time zone and as an absolute moment. Both texts are read together,
+  // right after the page loads, so "now" is the moment they describe.
+
+  const UNIT = { second: 1e3, minute: 6e4, hour: 36e5, day: 864e5, week: 6048e5, month: 2592e6, year: 31536e6 };
+
+  function parseAgo(text) {
+    const t = String(text || '').toLowerCase().replace(/^posted\s*/, '').trim();
+    if (/just now|moments? ago|few seconds/.test(t)) return { ms: 0, precision: 'minute' };
+    if (t === 'yesterday') return { ms: UNIT.day, precision: 'day' };
+    let m = t.match(/^last (week|month|year)$/);
+    if (m) return { ms: UNIT[m[1]], precision: m[1] };
+    m = t.match(/^(\d+|an?|one)\s+(second|minute|hour|day|week|month|year)s?\s+ago$/);
+    if (!m) return null;
+    const n = /^\d+$/.test(m[1]) ? +m[1] : 1;
+    return { ms: n * UNIT[m[2]], precision: m[2] };
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  // A Date shifted by `offsetMin`, read with UTC getters → wall-clock text in that zone.
+  const wall = (ms, offsetMin) => {
+    const d = new Date(ms + offsetMin * 6e4);
+    const h = d.getUTCHours();
+    return `${MONTHS[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()} ${((h + 11) % 12) + 1}:${pad(d.getUTCMinutes())} ${h < 12 ? 'AM' : 'PM'}`;
+  };
+  const zone = (min) => `UTC${min < 0 ? '−' : '+'}${pad(Math.floor(Math.abs(min) / 60))}:${pad(Math.abs(min) % 60)}`;
+
+  function createdTime(posted, client) {
+    const ago = parseAgo(posted);
+    if (!ago) return null;
+    const now = Date.now();
+    const at = now - ago.ms;
+    const out = { from: posted, precision: ago.precision, iso: new Date(at).toISOString(), jst: wall(at, 540) + ' JST' };
+    const m = client && client.localTime && client.localTime.match(/^(\d{1,2}):(\d{2})\s?([AP]M)$/i);
+    if (m) {
+      // Client's UTC offset: their clock minus UTC now, wrapped into −12h…+14h, rounded to 15 min.
+      const clientMin = ((+m[1] % 12) + (/p/i.test(m[3]) ? 12 : 0)) * 60 + +m[2];
+      const d = new Date(now);
+      let off = clientMin - (d.getUTCHours() * 60 + d.getUTCMinutes());
+      while (off <= -720) off += 1440;
+      while (off > 840) off -= 1440;
+      off = Math.round(off / 15) * 15;
+      Object.assign(out, {
+        clientLocal: wall(at, off),
+        clientZone: zone(off),
+        clientOffset: off,
+        clientPlace: [client.city, client.country].filter(Boolean).join(', '),
+        clientTimeSeen: client.localTime,
+      });
+    }
+    return out;
+  }
+
   // ---------- job post: /jobs/~id ----------
+
+  // Jobs that can't be applied to: 'private' = "Access denied" page in place of the job (invite
+  // only); 'closed' = red banner "This job is no longer available." over the post (no Apply now).
+  function jobUnavailable(L) {
+    if (L.some((l) => /^This job is private\./i.test(l))) return 'private';
+    if (L.some((l) => /^This job is no longer available\.?$/i.test(l))) return 'closed';
+    return null;
+  }
 
   function job() {
     const L = lines();
+    const unavailable = jobUnavailable(L);
+    if (unavailable === 'private') return { jobId: pathJobId(), url: location.href, unavailable, note: L.find((l) => /^This job is/i.test(l)), canApply: false, activity: null, created: null };
     const p = idx(L, 'Posted ');
     const out = { jobId: pathJobId(), url: location.href, title: p > 0 ? L[p - 1] : document.title, posted: p >= 0 ? L[p] : null, location: p >= 0 ? L[p + 1] : null };
     // Facts block starts one line before the first "Hourly" / "Fixed-price" label after the description.
@@ -129,6 +195,9 @@
     out.questionsInDescription = q < 0 ? [] : D.slice(q + 1).filter((l) => /^\d+[.)]\s/.test(l)).map((l) => l.replace(/^\d+[.)]\s*/, ''));
     out.client = client(L);
     out.activity = activity(L);
+    out.created = createdTime(out.posted, out.client);
+    // A closed job still shows its post (so the created time is still read).
+    if (unavailable) Object.assign(out, { unavailable, note: L.find((l) => /^This job is/i.test(l)), canApply: false });
     return out;
   }
 
@@ -159,6 +228,18 @@
     const first = (L.find((l) => /^Bid \d+ Connects or higher/.test(l)) || '').match(/^Bid (\d+)/);
     const bal = (L.find((l) => /^Remaining balance:/.test(l)) || '').match(/(\d[\d,]*)/);
     return { topBids: bids, firstPlaceBid: first ? +first[1] : null, bidInput: val('input[type=number]'), balance: bal ? num(bal[1]) : null };
+  }
+
+  // Edit mode of /nx/proposals/<id>: the boost card's Rank/Bid table → top bid in Connects.
+  function editBoost() {
+    const L = lines();
+    const s = between(L, 'Boost your proposal', ['Summary', 'Cover letter']);
+    const b = boost(['Boost your proposal', ...s]);
+    const bids = b.topBids.length ? b.topBids : [];
+    // Fallback for a plain table: "N Connects" cells.
+    if (!bids.length) s.forEach((l) => { const m = l.match(/^([\d,]+)\s*Connects\b/); if (m) bids.push({ connects: num(m[1]) }); });
+    const top = bids.find((x) => x.rank === 1)?.connects ?? (bids.length ? Math.max(...bids.map((x) => x.connects)) : b.firstPlaceBid);
+    return { ok: top != null, editMode: detect().editMode, top, bids, firstPlaceBid: b.firstPlaceBid, info: top != null ? `top boost ${top} Connects` : 'no boost bids found' };
   }
 
   function apply() {
@@ -383,6 +464,14 @@
     return String(text).replace(/\*\*(?=\S)([^*\n]+?)(?<=\S)\*\*/g, (_, t) => Array.from(t, bold).join(''));
   }
 
+  // One text box of the apply form: 0 = cover letter, 1… = screening questions in order.
+  async function fillTextarea(i, text) {
+    const tas = [...document.querySelectorAll('textarea')].filter(visible);
+    if (!tas[i]) return { ok: false, info: `text box ${i} not found (${tas.length} on the form)` };
+    const r = await setField(tas[i], boldify(text));
+    return { ...r, info: `${i === 0 ? 'cover letter' : 'answer ' + i}: ${String(text).length} chars` };
+  }
+
   // Fills the apply form for the detected job type. Never submits.
   async function fillApply(p) {
     const d = detect();
@@ -424,9 +513,113 @@
         await sleep(250);
       }
     }
-    const data = d.page === 'job' ? job() : d.page === 'apply' ? apply() : d.page === 'proposals_list' ? proposalsList() : d.page === 'proposal' ? proposal() : { text: document.body.innerText.slice(0, 3000) };
+    const data = d.page === 'job' ? { ...job(), freelancers: historyFreelancers(), screen: await screenJob() } : d.page === 'profile' ? profile() : d.page === 'apply' ? apply() : d.page === 'proposals_list' ? proposalsList() : d.page === 'proposal' ? proposal() : { text: document.body.innerText.slice(0, 3000) };
     return { ...d, data };
   }
 
-  window.__UP = { version: 1, boldify, detect, extract, job, apply, proposalsList, proposal, nextPage, goToPage, setField, setFixedMode, chooseOption, fillApply };
+  // Opens the collapsed rows of "Activity on this job" (Proposals, Invites, …) and returns the
+  // text lines of each row, keyed by the toggle's data-ev-label.
+  async function activityDetails(names = ['proposals', 'invites']) {
+    const out = {};
+    for (const name of names) {
+      const btn = document.querySelector(`button[data-test="proposals-insights-v2-job-activity-section-toggle"][data-ev-label="${name}"]`);
+      if (!btn) continue;
+      const sec = btn.closest('[data-test="proposals-insights-v2-job-activity-section"]');
+      const rows = () => sec.innerText.split('\n').map((l) => l.trim()).filter(Boolean);
+      if (rows().length <= 2) {
+        await tap(btn);
+        for (let i = 0; i < 20 && rows().length <= 2; i++) await sleep(150);
+      }
+      out[name] = rows();
+    }
+    return out;
+  }
+
+  // Drop rules from "Activity on this job" (user's rules):
+  //   shortlisted > 0                                   → drop
+  //   interviews > 0 and invites = 0                     → drop
+  //   interviews > 0 and interviews > accepted invites   → drop
+  // Opens the Proposals row (for shortlisted) and, only when needed, the Invites row.
+  async function screenJob() {
+    const a = activity(lines()) || {};
+    const n = { proposals: a.proposals, interviews: a.interviews ?? 0, invites: a.invites ?? 0 };
+    const reasons = [];
+    const rows = await activityDetails(['proposals']);
+    const pr = rows.proposals || [];
+    for (const k of ['unopened', 'opened', 'shortlisted', 'archived']) {
+      const i = pr.indexOf(k);
+      if (i > 0) n[k] = num(pr[i - 1]);
+    }
+    if (n.shortlisted == null) return { ok: false, info: 'could not read the shortlisted number', numbers: n };
+    if (n.shortlisted > 0) reasons.push(`${n.shortlisted} shortlisted`);
+    if (n.interviews > 0) {
+      if (!n.invites) {
+        reasons.push(`${n.interviews} interview(s) with no invites`);
+      } else {
+        const inv = (await activityDetails(['invites'])).invites || [];
+        for (const l of inv) {
+          const m = l.match(/^(Sent|Pending|Accepted|Declined):\s*(\d+)/i);
+          if (m) n['invites' + m[1][0].toUpperCase() + m[1].slice(1).toLowerCase()] = +m[2];
+        }
+        if (n.invitesAccepted == null) return { ok: false, info: 'could not read accepted invites', numbers: n };
+        if (n.interviews > n.invitesAccepted) reasons.push(`${n.interviews} interviews > ${n.invitesAccepted} accepted invites`);
+      }
+    }
+    return { ok: true, drop: reasons.length > 0, reasons, numbers: n, info: reasons.length ? 'drop: ' + reasons.join('; ') : 'keep' };
+  }
+
+  // ---------- freelancer profiles ("boost or no") ----------
+
+  // "$1.2K" / "$350" / "$2M" → dollars.
+  function money(t) {
+    const m = String(t || '').match(/\$([\d.,]+)\s*([KM])?/i);
+    if (!m) return null;
+    return Math.round(parseFloat(m[1].replace(/,/g, '')) * ({ K: 1e3, M: 1e6 }[(m[2] || '').toUpperCase()] || 1));
+  }
+
+  // Freelancer name links in the job page's "Client's recent history" (same tab on click).
+  function historyFreelancers() {
+    const seen = new Set();
+    const out = [];
+    for (const a of document.querySelectorAll('a[href*="/freelancers/"]')) {
+      if (!visible(a)) continue;
+      const href = a.href.split('?')[0];
+      const name = (a.innerText || '').trim();
+      if (!name || seen.has(href)) continue;
+      seen.add(href);
+      out.push({ name, href });
+    }
+    return out;
+  }
+
+  const NEW_JOBS_MAX = 5;
+
+  // /freelancers/~<id>/ — header and stats. new = Rising Talent badge or ≤ 5 total jobs.
+  function profile() {
+    const L = lines();
+    const te = L.indexOf('Total earnings');
+    if (!/^\/freelancers\//.test(location.pathname) || te < 0) return { ok: false, info: 'not a loaded profile page' };
+    const stat = (label) => { const i = L.indexOf(label); return i > 0 ? L[i - 1] : null; };
+    const head = L.slice(0, te);
+    const lt = head.findIndex((l) => /local time$/i.test(l));
+    let place = null;
+    for (let k = lt - 1; k >= 0 && k >= lt - 3; k--) if (L[k] && L[k] !== '–' && L[k] !== '-') { place = L[k]; break; }
+    const country = place ? place.split(',').pop().trim() : null;
+    const badges = ['Rising Talent', 'Top Rated Plus', 'Top Rated', 'Expert-Vetted'].filter((b) => head.includes(b));
+    const jss = (head.find((l) => /^\d+% Job Success$/.test(l)) || null);
+    const totalJobs = num(stat('Total jobs'));
+    const st = head.findIndex((l) => /^Status:/.test(l));
+    const name = st >= 0 ? head[st + 1] : ((head.find((l) => / \| Upwork$/.test(l)) || '').split(' - ')[0] || null);
+    const out = {
+      ok: true, url: location.href.split('?')[0], name,
+      place, country, badges, jobSuccess: jss,
+      totalEarnings: stat('Total earnings'), earnings: money(stat('Total earnings')), totalJobs, totalHours: num(stat('Total hours')),
+      own: head.includes('Profile settings') || head.includes('See public view'),
+    };
+    out.isNew = badges.includes('Rising Talent') || (totalJobs != null && totalJobs <= NEW_JOBS_MAX);
+    out.info = `${out.name} · ${country || '?'} · ${totalJobs ?? '?'} jobs · ${out.totalEarnings || '?'}${badges.length ? ' · ' + badges.join(', ') : ''} → ${out.isNew ? 'new' : 'not new'}`;
+    return out;
+  }
+
+  window.__UP = { version: 1, editBoost, money, historyFreelancers, profile, boldify, activityDetails, screenJob, fillTextarea, detect, extract, job, apply, proposalsList, proposal, nextPage, goToPage, setField, setFixedMode, chooseOption, fillApply };
 })();

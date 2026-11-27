@@ -108,3 +108,173 @@ chrome.storage.onChanged.addListener((changes) => {
 });
 
 send('get');
+
+// ---------- tabs ----------
+
+function showTab() {
+  const tab = { '#history': 'history', '#queue': 'queue' }[location.hash.split(':')[0]] || 'settings';
+  for (const t of ['settings', 'queue', 'history']) {
+    $('tab-' + t).hidden = tab !== t;
+    $(`tab-${t}-link`).className = tab === t ? 'on' : '';
+  }
+  if (tab === 'history') renderHistory();
+  if (tab === 'queue') renderQueue();
+}
+window.addEventListener('hashchange', showTab);
+
+// ---------- history ----------
+
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter((k) => k != null));
+  return e;
+};
+const mark = (on) => (on ? el('span', { className: 'yes', textContent: '✓' }) : el('span', { className: 'none', textContent: '—' }));
+
+// Day and hour:minute in Japan time, e.g. "26 15:42".
+function jst(iso) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Tokyo', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+  return `${p.day} ${p.hour}:${p.minute}`;
+}
+
+// Newest first: by date, then by when the record was last touched.
+const sortKey = (h) => Date.parse(h.date || '') || Date.parse(h.updatedAt || '') || 0;
+
+async function renderHistory() {
+  const { history = [], historyUpdatedAt } = await chrome.storage.local.get(['history', 'historyUpdatedAt']);
+  // Sent with a boost time: stays in the Queue until the boost is ticked there.
+  const rows = history.filter((h) => !h.pendingBoost).sort((a, b) => sortKey(b) - sortKey(a));
+  const body = $('histrows');
+  body.replaceChildren(...rows.map((h, i) => {
+    const toggle = (field) => el('input', {
+      type: 'checkbox',
+      checked: !!h[field],
+      onchange: (e) => setHistoryField(h.key, field, e.target.checked),
+    });
+    const status = h.status ?? '';
+    const statusCell = status ? el('span', { className: 'tag ' + status, textContent: status === 'outbid' ? 'Outbid' : 'Boosted' }) : null;
+    const when = status && h.boostedAt
+      ? el('span', { textContent: (h.boostedAtExact ? '' : '~') + jst(h.boostedAt), title: h.boostedAtExact ? 'sent by the extension' : 'first seen by Refresh' })
+      : null;
+    return el('tr', {},
+      el('td', { className: 'n', textContent: String(i + 1) }),
+      el('td', {},
+        h.url ? el('a', { href: h.url, target: '_blank', rel: 'noopener', textContent: h.title }) : h.title,
+        h.date ? el('div', { className: 'date', textContent: h.date }) : null),
+      el('td', { className: 'c' }, h.connects != null ? String(h.connects) : mark(false)),
+      el('td', { className: 'c' }, statusCell),
+      el('td', { className: 'c time' }, when),
+      el('td', { className: 'c' }, mark(h.viewed)),
+      el('td', { className: 'c' }, mark(h.interview)),
+      el('td', { className: 'c' }, toggle('call')),
+      el('td', { className: 'c' }, toggle('hire')));
+  }));
+  $('histempty').hidden = rows.length > 0;
+  const n = (f) => rows.filter((h) => h[f]).length;
+  $('histmeta').textContent = rows.length
+    ? `${rows.length} proposals · ${n('viewed')} viewed · ${n('interview')} interview · ${n('call')} call · ${n('hire')} hire${historyUpdatedAt ? ' · updated ' + new Date(historyUpdatedAt).toLocaleString() : ''}`
+    : '';
+}
+
+async function setHistoryField(key, field, value) {
+  const { history = [] } = await chrome.storage.local.get('history');
+  const h = history.find((x) => x.key === key);
+  if (h) h[field] = value;
+  await chrome.storage.local.set({ history });
+}
+
+$('histrefresh').onclick = async () => {
+  $('histrefresh').disabled = true;
+  $('histrefresh').textContent = 'Reading Upwork…';
+  try {
+    await send('refreshHistory');
+  } finally {
+    $('histrefresh').disabled = false;
+    $('histrefresh').textContent = 'Refresh from Upwork';
+  }
+};
+
+chrome.storage.onChanged.addListener((changes) => {
+  if ((changes.history || changes.historyUpdatedAt) && location.hash === '#history') renderHistory();
+  if (changes.inbox && location.hash.startsWith('#queue')) renderQueue();
+});
+
+// ---------- queue ----------
+
+// datetime-local value in Japan time ↔ ISO.
+function toJstInput(iso) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+    .formatToParts(new Date(iso)).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}`;
+}
+const fromJstInput = (v) => (v ? new Date(v + ':00+09:00').toISOString() : null);
+
+const STATE_TEXT = { new: 'Waiting', applying: 'Working on it', ready: 'Ready for review', sent: 'Sent', failed: 'Failed' };
+
+// Waiting/working/ready/failed jobs, and sent jobs whose boost is not ticked yet.
+const inQueue = (m) => ['new', 'applying', 'ready', 'failed'].includes(m.state || 'new') || (m.state === 'sent' && m.boost?.at && !m.boostDone);
+
+async function renderQueue() {
+  // Don't redraw under a boost time being edited.
+  if (document.activeElement?.closest?.('#queuelist')) return;
+  const { inbox = [] } = await chrome.storage.local.get('inbox');
+  const items = inbox.filter(inQueue).sort((a, b) =>
+    (b.state === 'sent') - (a.state === 'sent') ||
+    (a.state === 'sent' ? Date.parse(a.boost.at) - Date.parse(b.boost.at) : (a.seq ?? 0) - (b.seq ?? 0)));
+  $('queuelist').replaceChildren(...items.map(card));
+  // #queue:<seq> (opened after a boost alert): bring that job's card into view, once.
+  const focus = location.hash.split(':')[1];
+  const c = focus && document.querySelector(`.card[data-seq="${CSS.escape(focus)}"]`);
+  if (c) {
+    c.classList.add('focus');
+    c.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    history.replaceState(null, '', '#queue');
+  }
+  $('queueempty').hidden = items.length > 0;
+  const n = (st) => items.filter((m) => (m.state || 'new') === st).length;
+  $('queuemeta').textContent = items.length ? `${n('new') + n('applying')} waiting · ${n('ready')} ready · ${n('failed')} failed · ${n('sent')} sent, waiting to boost` : '';
+}
+
+function card(m) {
+  const b = m.body || {};
+  const state = m.state || 'new';
+  const sent = state === 'sent';
+  const due = sent && Date.parse(m.boost.at) <= Date.now();
+  const c = m.created;
+  const time = el('input', {
+    type: 'datetime-local',
+    value: m.boost?.at ? toJstInput(m.boost.at) : '',
+    onchange: (e) => send('setBoost', { seq: m.seq, at: fromJstInput(e.target.value) }),
+    onblur: () => setTimeout(renderQueue, 0),
+  });
+  const box = el('div', { className: 'card' + (due ? ' due' : '') },
+    el('div', { className: 'top' },
+      el('a', { href: m.proposalUrl || b.url, target: '_blank', rel: 'noopener', textContent: b.title || b.url || 'job' }),
+      el('span', { className: 'tag ' + (m.boostPhase === 'skipped' ? 'failed' : state), textContent: m.boostPhase === 'skipped' ? 'Boost skipped' : STATE_TEXT[state] || state })),
+    el('div', { className: 'meta' },
+      el('span', { textContent: [b.budget?.text, b.location?.text].filter(Boolean).join(' · ') }),
+      el('span', { textContent: m.clientNew == null ? '' : m.clientNew ? 'New client' : 'Existing client' }),
+      c ? el('span', { textContent: `Created ${c.clientLocal ? c.clientLocal + ' ' + c.clientZone + ' (client) · ' : ''}${c.jst}` }) : null,
+      m.receivedAt ? el('span', { textContent: 'Received ' + jst(m.receivedAt) + ' JST' }) : null),
+    el('div', { className: 'boost' },
+      el('b', { textContent: 'Boost' }),
+      m.boost?.type ? el('span', { className: 'tag type', textContent: { manual: 'set by hand', now: 'right after sending' }[m.boost.type] || m.boost.type + ' type' }) : null,
+      time, el('span', { textContent: 'JST' }),
+      el('span', { className: 'rule', textContent: m.boost?.edited ? (m.boost.at ? 'set by hand — this is the boost time' : 'no boost — set by hand') : m.boost?.rule || (state === 'new' ? 'set when the job is read' : 'no boost time') }),
+      due && !m.boostChecked ? el('b', { textContent: '⏰ boost time — checked while running' }) : null),
+    m.boostNote ? el('div', { className: 'meta', textContent: (m.boostNote.startsWith('confirmed') ? '🚀 ' : '') + m.boostNote }) : null,
+    m.note ? el('div', { className: 'meta', textContent: m.note }) : null,
+    el('div', { className: 'actions' },
+      m.boostPhase === 'alerted' ? el('button', { className: 'primary', textContent: 'Handle', title: 'Boost it now: pauses the run', onclick: () => send('boostHandle', { seq: m.seq }) }) : null,
+      m.boostPhase === 'handling' ? el('button', { className: 'primary', textContent: 'Done', title: 'Same boost time = boosted (to History); changed = stays here with the new time', onclick: () => send('boostHandled', { seq: m.seq }) }) : null,
+      sent && !m.boostPhase ? el('label', { className: 'check' }, el('input', { type: 'checkbox', onchange: () => send('boostDone', { seq: m.seq }) }), 'Boosted') : null,
+      el('button', { className: 'drop', textContent: 'Drop', disabled: state === 'applying', onclick: () => confirm(`Drop "${b.title || 'this job'}"?`) && send('dropJob', { seq: m.seq }) })));
+  box.dataset.seq = String(m.seq);
+  return box;
+}
+
+// Due markers appear without waiting for a storage change.
+setInterval(() => location.hash.startsWith('#queue') && renderQueue(), 30000);
+
+showTab();

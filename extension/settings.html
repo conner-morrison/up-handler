@@ -2,7 +2,7 @@
 <html>
 <head>
 <meta charset="utf-8">
-<title>Up Handler Settings</title>
+<title>Up Handler</title>
 <link rel="icon" href="icons/icon32.png">
 <style>
   :root { --accent: #ffc107; --ink: #1d1d1f; --muted: #666; --line: #e3e3e3; }
@@ -11,6 +11,7 @@
   header img { width: 32px; height: 32px; }
   header h1 { font-size: 18px; margin: 0; }
   main { max-width: 720px; margin: 24px auto; padding: 0 16px; display: grid; gap: 20px; }
+  [hidden] { display: none !important; }
   section { background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 20px 22px; }
   h2 { font-size: 16px; margin: 0 0 4px; }
   .muted { color: var(--muted); font-size: 13px; margin: 0 0 14px; }
@@ -38,14 +39,85 @@
   label.check { display: flex; align-items: center; gap: 8px; font-size: 14px; font-weight: 600; color: var(--ink); margin-top: 6px; }
   label.check input { width: auto; }
   select { padding: 8px 10px; border: 1px solid #ccc; border-radius: 8px; font-size: 13px; background: #fff; }
+  nav.tabs { display: flex; gap: 4px; padding: 0 24px; background: var(--accent); }
+  nav.tabs a { padding: 8px 16px; border-radius: 8px 8px 0 0; color: var(--ink); text-decoration: none; font-weight: 600; font-size: 14px; }
+  nav.tabs a.on { background: #f6f6f7; }
+  main.wide { max-width: 1100px; }
+  .toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .toolbar .grow { flex: 1; }
+  table.hist { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 14px; }
+  table.hist th { text-align: left; font-size: 12px; color: var(--muted); font-weight: 600; padding: 8px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: #fff; }
+  table.hist td { padding: 8px; border-bottom: 1px solid #f0f0f0; vertical-align: top; }
+  table.hist td.c, table.hist th.c { text-align: center; }
+  table.hist td.n { color: var(--muted); font-variant-numeric: tabular-nums; width: 40px; }
+  table.hist a { color: var(--ink); }
+  table.hist .date { color: var(--muted); font-size: 12px; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; background: #eee; color: #555; white-space: nowrap; }
+  .tag.boosted { background: #e3f2fd; color: #1565c0; }
+  .tag.outbid { background: #fff3e0; color: #e65100; }
+  td.time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .yes { color: #2e7d32; font-weight: 700; }
+  .none { color: #bbb; }
+  #queuelist { display: grid; gap: 10px; margin-top: 14px; }
+  .card { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; }
+  .card.due { border-color: #f9a825; background: #fffbea; }
+  .card.focus { outline: 3px solid #6a1b9a; outline-offset: 2px; animation: pulse 1s ease-in-out 3; }
+  @keyframes pulse { 50% { outline-color: transparent; } }
+  .card .top { display: flex; gap: 10px; align-items: baseline; }
+  .card .top a { flex: 1; font-weight: 600; color: var(--ink); }
+  .card .meta { color: var(--muted); font-size: 12px; display: flex; gap: 14px; flex-wrap: wrap; }
+  .card .boost { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
+  .card .boost input[type=datetime-local] { width: auto; padding: 4px 8px; }
+  .card .boost .rule { color: var(--muted); font-size: 12px; }
+  .card .actions { display: flex; gap: 10px; align-items: center; justify-content: flex-end; }
+  .card .actions label.check { margin: 0; font-size: 13px; }
+  .card button.drop { padding: 4px 12px; color: #c62828; }
+  .tag.new, .tag.applying { background: #fff3cd; color: #8a6100; }
+  .tag.ready { background: #e3f2fd; color: #1565c0; }
+  .tag.sent { background: #e8f5e9; color: #2e7d32; }
+  .tag.failed { background: #ffebee; color: #c62828; }
+  .tag.type { background: #1d1d1f; color: #fff; }
+  #queueempty { color: var(--muted); padding: 24px 0; text-align: center; }
+  #histempty { color: var(--muted); padding: 24px 0; text-align: center; }
 </style>
 </head>
 <body>
 <header>
   <img src="icons/icon32.png" alt="">
-  <h1>Up Handler Settings</h1>
+  <h1>Up Handler</h1>
 </header>
-<main>
+<nav class="tabs">
+  <a href="#settings" id="tab-settings-link">Settings</a>
+  <a href="#queue" id="tab-queue-link">Queue</a>
+  <a href="#history" id="tab-history-link">History</a>
+</nav>
+<main id="tab-queue" class="wide" hidden>
+  <section>
+    <div class="toolbar">
+      <h2 class="grow" style="margin:0">Queue</h2>
+      <span id="queuemeta" class="muted" style="margin:0"></span>
+    </div>
+    <p class="muted" style="margin:8px 0 0">Jobs received from the server. Dropped jobs leave the list. Sent jobs move to History, except those with a boost time: they stay here, a Telegram alert goes out at the boost time, and ticking "Boosted" moves them to History. Boost times are in JST and can be changed by hand (clear the time for no boost).</p>
+    <div id="queuelist"></div>
+    <div id="queueempty" hidden>No jobs in the queue.</div>
+  </section>
+</main>
+<main id="tab-history" class="wide" hidden>
+  <section>
+    <div class="toolbar">
+      <h2 class="grow" style="margin:0">Proposals</h2>
+      <span id="histmeta" class="muted" style="margin:0"></span>
+      <button id="histrefresh" class="primary">Refresh from Upwork</button>
+    </div>
+    <p class="muted" style="margin:8px 0 0">Refresh reads Active and every page of Submitted proposals in the linked tab (it opens the proposals page there). Connects is recorded for proposals the extension sends; Call and Hire are ticked here. Boosted time is day and hour:minute in JST — exact for proposals the extension sent, otherwise (~) when a Refresh first saw the boost.</p>
+    <table class="hist">
+      <thead><tr><th>No</th><th>Title</th><th class="c">Connects</th><th class="c">Status</th><th class="c">Boosted (JST)</th><th class="c">Viewed</th><th class="c">Interview</th><th class="c">Call</th><th class="c">Hire</th></tr></thead>
+      <tbody id="histrows"></tbody>
+    </table>
+    <div id="histempty" hidden>No proposals yet. Press "Refresh from Upwork".</div>
+  </section>
+</main>
+<main id="tab-settings">
   <section>
     <h2>Server registration</h2>
     <p class="muted">The extension cannot run until this device is approved on the relay server and a channel is allocated to it.</p>

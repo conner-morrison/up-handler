@@ -17,6 +17,7 @@
   #run { background: #2e7d32; color: #fff; border-color: #2e7d32; }
   #stop { background: #c62828; color: #fff; border-color: #c62828; }
   #resume[data-action="stillBid"] { background: #f9a825; border-color: #f9a825; color: #1d1d1f; }
+  #resume[data-action="boostSkipped"] { background: #6a1b9a; border-color: #6a1b9a; color: #fff; }
   #resume[data-action="charged"] { background: #1565c0; border-color: #1565c0; color: #fff; }
   input { width: 100%; box-sizing: border-box; padding: 6px; border: 1px solid #ccc; border-radius: 6px; font-size: 12px; }
   .muted { color: #666; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -47,6 +48,7 @@
   <div class="muted" id="queue">Job queue: —</div>
   <div class="row">
     <button id="run">Run</button>
+    <button id="teach" title="Take commands from the bridge without working the job queue">Teach</button>
     <button id="pause">Pause</button>
     <button id="resume">Resume</button>
     <button id="stop">Stop</button>
