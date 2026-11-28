@@ -57,6 +57,33 @@ const ready = chrome.storage.local.get('state').then(({ state }) => {
 
 class Stopped extends Error {}
 
+// Run / Teach / Stop cut off the loop before them, even one stuck in a page call that never
+// returns (e.g. a scroll animation in a hidden tab): its pending waits reject with Stopped.
+let loopGen = 0;
+let abortLoop;
+let loopAborted;
+function armAbort() {
+  loopAborted = new Promise((_, reject) => (abortLoop = () => reject(new Stopped())));
+  loopAborted.catch(() => {});
+}
+armAbort();
+const cancellable = (p) => Promise.race([p, loopAborted]);
+
+async function cutOffLoop() {
+  abortLoop();
+  armAbort();
+  loopGen++;
+  loopActive = false;
+  // Jobs left mid-way or at review go back to Waiting.
+  const items = await inbox();
+  const stuck = items.filter((m) => m.state === 'applying' || m.state === 'ready');
+  if (!stuck.length) return;
+  const now = new Date().toISOString();
+  stuck.forEach((m) => Object.assign(m, { state: 'new', note: '', updatedAt: now }));
+  await chrome.storage.local.set({ inbox: items });
+  await log(`↩ ${stuck.length} job(s) back to Waiting: ${stuck.map((m) => m.body?.title || 'job').join(', ')}`);
+}
+
 const DAY = 86400000;
 const hm = (t) => +t.slice(0, 2) * 60 + +t.slice(3);
 
@@ -135,7 +162,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Blocks while paused, throws when stopped. Called between every step.
 async function checkpoint() {
-  while (S.status === 'paused') await sleep(300);
+  while (S.status === 'paused') await cancellable(sleep(300));
   if (S.status === 'stopped' || S.status === 'idle') throw new Stopped();
 }
 
@@ -217,7 +244,7 @@ async function humanGate(url) {
 
 async function inPage(func, ...args) {
   const tab = await linkedTab();
-  const [r] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func, args });
+  const [r] = await cancellable(chrome.scripting.executeScript({ target: { tabId: tab.id }, func, args }));
   return r && r.result;
 }
 
@@ -225,8 +252,8 @@ async function inPage(func, ...args) {
 // (human-like pointer/scroll/typing), plain "x" from upwork-page.js (Upwork knowledge).
 async function up(fn, ...args) {
   const tab = await linkedTab();
-  await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['human.js', 'upwork-page.js'] });
-  const [r] = await chrome.scripting.executeScript({
+  await cancellable(chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['human.js', 'upwork-page.js'] }));
+  const [r] = await cancellable(chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: (path, a, human) => {
       Object.assign(window.__HU, human);
@@ -234,7 +261,7 @@ async function up(fn, ...args) {
       return obj[name](...a);
     },
     args: [fn, args, S.human],
-  });
+  }));
   return r && r.result;
 }
 
@@ -253,7 +280,7 @@ async function think() {
   while (Date.now() < end) {
     await checkpoint();
     const slice = Math.min(1500, end - Date.now());
-    try { await up('HU.idle', slice); } catch { await sleep(slice); }
+    try { await up('HU.idle', slice); } catch (e) { if (e instanceof Stopped) throw e; await sleep(slice); }
   }
 }
 
@@ -375,7 +402,8 @@ async function pageContext() {
   try {
     const d = await up('detect');
     return `Current page: ${d.page}${d.jobType ? ' (' + d.jobType + ')' : ''}${d.editMode ? ', edit mode' : ''} — ${d.url}`;
-  } catch {
+  } catch (e) {
+    if (e instanceof Stopped) throw e;
     return '';
   }
 }
@@ -540,12 +568,16 @@ async function execCommand(cmd) {
   }
 }
 
-async function commandLoop() {
+async function commandLoop(gen) {
   await log('Listening for commands from bridge…');
-  while (true) {
+  while (gen === loopGen) {
     await checkpoint();
     const res = await fetch(`${BRIDGE}/commands`).then((x) => x.json()).catch(() => null);
     for (const cmd of (res && res.commands) || []) {
+      if (gen !== loopGen) {
+        postBridge('/result', { id: cmd.id, ok: false, info: 'cut off by Run/Teach/Stop — send it again' });
+        continue;
+      }
       try {
         if (!['wait', 'detect', 'extract', 'text', 'scan'].includes(cmd.type)) await think();
         const r = await step(`${cmd.type} ${cmd.url || cmd.selector || cmd.text || cmd.question || ''}`.trim(), () => execCommand(cmd));
@@ -557,7 +589,7 @@ async function commandLoop() {
       }
     }
     await processDueBoost();
-    await processNextJob();
+    await processNextJob(gen);
     await sleep(1000);
   }
 }
@@ -565,9 +597,10 @@ async function commandLoop() {
 function startCommandLoop() {
   if (loopActive) return;
   loopActive = true;
-  commandLoop()
+  const gen = loopGen;
+  commandLoop(gen)
     .catch((e) => !(e instanceof Stopped) && log('Command loop error: ' + e.message, 'error'))
-    .finally(() => (loopActive = false));
+    .finally(() => gen === loopGen && (loopActive = false));
 }
 
 // ---------- the task ----------
@@ -789,7 +822,7 @@ async function boostCheck(it) {
   return [true, `${rules.total} proposals · not viewed · top boost ${top.top} Connects`];
 }
 
-async function processNextJob() {
+async function processNextJob(gen) {
   if (S.status !== 'running') return;
   const next = (await inbox()).find((m) => !m.state || m.state === 'new');
   if (!next) return;
@@ -802,7 +835,8 @@ async function processNextJob() {
     postBridge('/result', { id: 'job-' + next.seq, ok: true, info: `${state}: ${note}` });
   } catch (e) {
     if (e instanceof Stopped) {
-      await setJobState(next.seq, 'new');
+      // A cut-off loop leaves the job to cutOffLoop (a fresh loop may already be on it).
+      if (gen === loopGen) await setJobState(next.seq, 'new');
       throw e;
     }
     await setJobState(next.seq, 'failed', e.message);
@@ -1299,12 +1333,14 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (R.state !== 'ready') throw new Error('Not registered yet: register in Settings and wait for a channel to be allocated.');
         await linkedTab();
         await chrome.storage.session.set({ logs: [] });
+        await cutOffLoop();
         setStatus('running', 'working the job queue');
         await log(`Run — ${(await inbox()).filter((m) => !m.state || m.state === 'new').length} job(s) queued`);
         startCommandLoop();
         break;
       case 'teach':
         await linkedTab();
+        await cutOffLoop();
         setStatus('teaching', 'taking commands from the bridge — job queue on hold');
         await log('Teach mode — the job queue is left alone');
         startCommandLoop();
@@ -1338,6 +1374,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       case 'stop':
         setStatus('stopped', '');
         await log('Stop requested');
+        await cutOffLoop();
         break;
       case 'humanize':
         S.human = { on: !!msg.on, speed: Number(msg.speed) || 1 };
