@@ -22,7 +22,7 @@ function render(s, reg, q) {
   const [text, cls] = REG_TEXT[reg.state] || [reg.state, 'bad'];
   $('regtext').textContent = reg.state === 'ready' && reg.channels.length ? `${text} · #${reg.channels.join(', #')}` : text;
   $('reg').className = cls;
-  $('linked').textContent = s.linkedTabId != null ? `Linked: #${s.linkedTabId} — ${s.linkedTitle}` : 'No tab linked';
+  showLinked(s.linkedTabId);
   $('queue').textContent = `Job queue: ${q.new} waiting · ${q.ready} ready for review · ${q.sent} sent · ${q.dropped} dropped · ${q.failed + q.skipped} failed/skipped${s.autoSend ? ' · auto-send ON' : ''}`;
   $('status').innerHTML = `Status: <b>${s.status}</b>${s.step ? ' — ' + s.step : ''}`;
   const busy = ['running', 'paused', 'teaching'].includes(s.status);
@@ -36,6 +36,22 @@ function render(s, reg, q) {
   $('resume').dataset.action = special ? special[1] : 'resume';
   $('resume').title = special ? { stillBid: 'Turn the Connects check off and keep bidding', charged: 'Turn the Connects check back on and carry on', boostSkipped: 'Mark the boost as skipped and carry on' }[special[1]] : '';
   $('stop').disabled = !busy;
+}
+
+// The linked tab as it is now: its current page, whether it's in front, or that it's gone.
+async function showLinked(id) {
+  const box = $('linked');
+  box.className = 'muted';
+  if (id == null) { box.textContent = 'No tab linked'; box.title = ''; return; }
+  const tab = await chrome.tabs.get(id).catch(() => null);
+  if (!tab) { box.textContent = `Linked tab #${id} is closed — link a tab again`; box.className = 'muted bad'; box.title = ''; return; }
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
+  const where = tab.status === 'loading' ? 'loading…' : !tab.active || win?.state === 'minimized' ? 'in the background' : 'in front';
+  let page = '';
+  try { const u = new URL(tab.url || tab.pendingUrl || ''); page = u.host.replace(/^www\./, '') + u.pathname; } catch {}
+  box.textContent = `Linked: #${id} · ${where} — ${tab.title || page}`;
+  box.title = page;
+  if (where === 'in the background') box.className = 'muted warn';
 }
 
 function renderLogs(logs = []) {
@@ -59,7 +75,12 @@ $('teach').onclick = () => send('teach');
 $('pause').onclick = () => send('pause');
 $('resume').onclick = () => send($('resume').dataset.action || 'resume');
 $('stop').onclick = () => send('stop');
-$('settings').onclick = $('regopen').onclick = () => chrome.runtime.openOptionsPage();
+$('regopen').onclick = () => chrome.runtime.openOptionsPage();
+
+// Tab switches and page loads don't touch storage; follow them directly.
+chrome.tabs.onActivated.addListener(() => send('get'));
+chrome.tabs.onUpdated.addListener((id, info) => (info.status || info.title) && send('get'));
+chrome.tabs.onRemoved.addListener(() => send('get'));
 
 chrome.storage.onChanged.addListener((changes) => {
   if (changes.logs) renderLogs(changes.logs.newValue);

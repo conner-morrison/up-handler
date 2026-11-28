@@ -9,7 +9,8 @@ const MODEL = 'claude-opus-5-5';
 // status: idle | running | paused | stopped | teaching (bridge commands only, queue untouched)
 // human: human-like browsing (curved pointer, uneven scrolls, typing, random breaks); speed scales all delays.
 // autoSend: click "Send for N Connects" by itself after filling (off = stop there for review).
-let S = { linkedTabId: null, linkedTitle: '', status: 'idle', step: '', apiKey: '', human: { on: true, speed: 1 }, telegram: { chatId: '', token: '' }, autoSend: false, connectsCheck: true, stillBid: false, lowConnects: 300, pauseReason: '' };
+const S_DEFAULT = { linkedTabId: null, linkedTitle: '', status: 'idle', step: '', apiKey: '', human: { on: true, speed: 1 }, telegram: { chatId: '', token: '' }, autoSend: false, connectsCheck: true, stillBid: false, lowConnects: 300, pauseReason: '' };
+let S = structuredClone(S_DEFAULT);
 // With the Connects check off, sending still stops below this many Connects left.
 const CONNECTS_FLOOR = 30;
 // "Boost or no": clients who spent less than this get their past freelancers checked.
@@ -39,8 +40,21 @@ const BOOST_TIMES = [
   ['M', '23:30', '03:00', '04:00'], // across midnight: the coming 4 am
 ];
 let loopActive = false;
+// Saved state over the defaults; a linked tab that closed while the worker was asleep
+// (onRemoved missed) is let go.
+function loadState(state) {
+  const d = structuredClone(S_DEFAULT);
+  S = state ? { ...d, ...state, human: { ...d.human, ...(state.human || {}) }, telegram: { ...d.telegram, ...(state.telegram || {}) } } : d;
+  if (S.linkedTabId != null) chrome.tabs.get(S.linkedTabId).catch(() => {
+    S.linkedTabId = null;
+    S.linkedTitle = '';
+    if (active()) S.status = 'stopped';
+    save();
+  });
+}
+
 const ready = chrome.storage.local.get('state').then(({ state }) => {
-  if (state) S = { ...S, ...state, human: { ...S.human, ...(state.human || {}) }, telegram: { ...S.telegram, ...(state.telegram || {}) } };
+  loadState(state);
   // A worker restart kills any in-flight run; keep it resumable via the command loop,
   // and put a job that was mid-way back in the queue.
   chrome.storage.local.get('inbox').then(({ inbox: items = [] }) => {
@@ -56,6 +70,9 @@ const ready = chrome.storage.local.get('state').then(({ state }) => {
 });
 
 class Stopped extends Error {}
+
+// Database file (Settings → Database / Load database): all of chrome.storage.local plus the log.
+const DB_FORMAT = 'up-handler-db';
 
 // Run / Teach / Stop cut off the loop before them, even one stuck in a page call that never
 // returns (e.g. a scroll animation in a hidden tab): its pending waits reject with Stopped.
@@ -1162,13 +1179,15 @@ async function applyJob(msg) {
 
 const DEFAULT_SERVER = 'https://relay-production-7643.up.railway.app/upwork';
 // state: unregistered | requesting | pending | waiting_channel | ready | rejected | error
-let R = { server: DEFAULT_SERVER, name: '', state: 'unregistered', ticket: '', fingerprint: '', workerId: '', channels: [], log: [] };
+const R_DEFAULT = { server: DEFAULT_SERVER, name: '', state: 'unregistered', ticket: '', fingerprint: '', workerId: '', channels: [], log: [] };
+let R = structuredClone(R_DEFAULT);
 let regRun = 0; // bumped to cancel a running loop
-const regReady = chrome.storage.local.get('reg').then(({ reg }) => {
-  if (reg) R = { ...R, ...reg };
+function loadReg(reg) {
+  R = { ...structuredClone(R_DEFAULT), ...(reg || {}) };
   if (!R.name) R.name = 'up-handler-' + Math.random().toString(36).slice(2, 6);
   if (['requesting', 'pending', 'waiting_channel', 'ready'].includes(R.state)) startRegLoop();
-});
+}
+const regReady = chrome.storage.local.get('reg').then(({ reg }) => loadReg(reg));
 
 function saveReg() {
   return chrome.storage.local.set({ reg: R });
@@ -1496,6 +1515,26 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         await log(`🗑 Dropped by hand: ${it.body?.title || ''}`);
         break;
       }
+      case 'loadDb': {
+        // A database file from the Settings page replaces everything the extension keeps.
+        const d = msg.data;
+        if (d?.format !== DB_FORMAT || !d.local || typeof d.local !== 'object') throw new Error('This is not an Up Handler database file.');
+        if (active()) setStatus('stopped', '');
+        await cutOffLoop();
+        regRun++; // the registration loop restarts from the loaded registration
+        const local = { ...d.local };
+        if (local.state) local.state = { ...local.state, status: 'idle', step: '', pauseReason: '' };
+        if (Array.isArray(local.inbox)) local.inbox = local.inbox.map((m) => (m.state === 'applying' ? { ...m, state: 'new' } : m));
+        await chrome.storage.local.clear();
+        await chrome.storage.local.set(local);
+        await chrome.storage.session.set({ logs: d.session?.logs || [] });
+        loadState(local.state);
+        loadReg(local.reg);
+        await save();
+        await saveReg();
+        await log(`Database loaded — saved ${d.exportedAt || '?'} by v${d.extensionVersion || '?'} · ${(local.inbox || []).length} queue jobs · ${(local.history || []).length} history records`);
+        break;
+      }
       case 'settings':
         S.apiKey = msg.apiKey || '';
         await save();
@@ -1515,6 +1554,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     .then(sendResponse)
     .catch((e) => sendResponse({ ok: false, error: e.message }));
   return true;
+});
+
+// The linked tab's title follows its page, so the popup shows where it really is.
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (tabId !== S.linkedTabId || info.title == null || info.title === S.linkedTitle) return;
+  S.linkedTitle = info.title;
+  save();
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {

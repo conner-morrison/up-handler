@@ -78,6 +78,9 @@
   .tag.failed { background: #ffebee; color: #c62828; }
   .tag.type { background: #1d1d1f; color: #fff; }
   #queueempty { color: var(--muted); padding: 24px 0; text-align: center; }
+  header .grow { flex: 1; }
+  header button.db { display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px; font-size: 13px; }
+  header button.db svg { width: 15px; height: 15px; }
   #histempty { color: var(--muted); padding: 24px 0; text-align: center; }
 </style>
 </head>
@@ -85,6 +88,11 @@
 <header>
   <img src="icons/icon32.png" alt="">
   <h1>Up Handler</h1>
+  <span class="grow"></span>
+  <button id="dbsave" class="db" title="Download everything the extension keeps (settings, keys, registration, queue, history, log) as one file">Database
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button>
+  <button id="dbload" class="db" title="Replace everything with a downloaded database file">Load database</button>
+  <input type="file" id="dbfile" accept=".json,application/json" hidden>
 </header>
 <nav class="tabs">
   <a href="#settings" id="tab-settings-link">Settings</a>

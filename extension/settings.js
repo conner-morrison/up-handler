@@ -289,3 +289,46 @@ document.addEventListener('visibilitychange', () => {
 });
 
 showTab();
+
+// ---------- database file ----------
+// One JSON file with everything the extension keeps: chrome.storage.local (settings and keys,
+// registration, queue, history) and the session log. Load database puts it all back.
+
+$('dbsave').onclick = async () => {
+  const data = {
+    format: 'up-handler-db',
+    extensionVersion: chrome.runtime.getManifest().version,
+    exportedAt: new Date().toISOString(),
+    local: await chrome.storage.local.get(null),
+    session: await chrome.storage.session.get('logs'),
+  };
+  const stamp = data.exportedAt.slice(0, 16).replace(/[-:]/g, '').replace('T', '-');
+  const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' })), download: `up-handler-db-${stamp}.json` });
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+};
+
+$('dbload').onclick = () => $('dbfile').click();
+$('dbfile').onchange = async (e) => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  let data;
+  try {
+    data = JSON.parse(await file.text());
+  } catch {
+    return alert('This file is not valid JSON.');
+  }
+  if (data?.format !== 'up-handler-db' || !data.local) return alert('This is not an Up Handler database file.');
+  const L = data.local;
+  const msg = `Load "${file.name}"?\n\nSaved ${data.exportedAt ? new Date(data.exportedAt).toLocaleString() : '?'} by v${data.extensionVersion || '?'}:\n` +
+    `· ${(L.inbox || []).length} queue jobs, ${(L.history || []).length} history records\n· registration: ${L.reg?.name || '—'} (${L.reg?.state || '—'})\n\n` +
+    'This replaces everything the extension keeps now, and stops a run in progress.';
+  if (!confirm(msg)) return;
+  const r = await send('loadDb', { data });
+  if (r?.ok) {
+    showTab();
+    alert('Database loaded.');
+  }
+};
+
