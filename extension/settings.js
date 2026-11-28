@@ -104,7 +104,7 @@ $('human').onchange = $('speed').onchange = async () => {
 };
 
 chrome.storage.onChanged.addListener((changes) => {
-  if (changes.reg) send('get');
+  if (changes.reg || changes.state) send('get');
 });
 
 send('get');
@@ -215,9 +215,10 @@ const STATE_TEXT = { new: 'Waiting', applying: 'Working on it', ready: 'Ready fo
 // Waiting/working/ready/failed jobs, and sent jobs whose boost is not ticked yet.
 const inQueue = (m) => ['new', 'applying', 'ready', 'failed'].includes(m.state || 'new') || (m.state === 'sent' && m.boost?.at && !m.boostDone);
 
+let dueTimer;
 async function renderQueue() {
   // Don't redraw under a boost time being edited.
-  if (document.activeElement?.closest?.('#queuelist')) return;
+  if (document.activeElement?.matches?.('#queuelist input[type="datetime-local"]')) return;
   const { inbox = [] } = await chrome.storage.local.get('inbox');
   const items = inbox.filter(inQueue).sort((a, b) =>
     (b.state === 'sent') - (a.state === 'sent') ||
@@ -232,6 +233,10 @@ async function renderQueue() {
     history.replaceState(null, '', '#queue');
   }
   $('queueempty').hidden = items.length > 0;
+  // Redraw the moment the next boost time passes, so its due marker shows on time.
+  clearTimeout(dueTimer);
+  const next = Math.min(...items.filter((m) => m.state === 'sent').map((m) => Date.parse(m.boost.at)).filter((t) => t > Date.now()));
+  if (next < Infinity) dueTimer = setTimeout(renderQueue, Math.min(next - Date.now() + 500, 2 ** 31 - 1));
   const n = (st) => items.filter((m) => (m.state || 'new') === st).length;
   $('queuemeta').textContent = items.length ? `${n('new') + n('applying')} waiting · ${n('ready')} ready · ${n('failed')} failed · ${n('sent')} sent, waiting to boost` : '';
 }
@@ -274,7 +279,11 @@ function card(m) {
   return box;
 }
 
-// Due markers appear without waiting for a storage change.
-setInterval(() => location.hash.startsWith('#queue') && renderQueue(), 30000);
+// Back on a page left in the background: catch up on anything missed.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  send('get');
+  showTab();
+});
 
 showTab();
