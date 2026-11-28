@@ -162,7 +162,9 @@ async function renderHistory() {
       el('td', {},
         h.url ? el('a', { href: h.url, target: '_blank', rel: 'noopener', textContent: h.title }) : h.title,
         h.date ? el('div', { className: 'date', textContent: h.date }) : null),
-      el('td', { className: 'c' }, h.connects != null ? String(h.connects) : mark(false)),
+      el('td', { className: 'c' }, h.connects != null
+        ? el('span', { textContent: String(h.connects), title: h.boostConnects ? `${h.proposalConnects ?? '?'} proposal + ${h.boostConnects} boost` : '' })
+        : mark(false)),
       el('td', { className: 'c' }, statusCell),
       el('td', { className: 'c time' }, when),
       el('td', { className: 'c' }, mark(h.viewed)),

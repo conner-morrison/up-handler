@@ -9,7 +9,7 @@ const MODEL = 'claude-opus-5-5';
 // status: idle | running | paused | stopped | teaching (bridge commands only, queue untouched)
 // human: human-like browsing (curved pointer, uneven scrolls, typing, random breaks); speed scales all delays.
 // autoSend: click "Send for N Connects" by itself after filling (off = stop there for review).
-let S = { linkedTabId: null, linkedTitle: '', status: 'idle', step: '', apiKey: '', human: { on: true, speed: 1 }, telegram: { chatId: '', token: '' }, autoSend: false, connectsCheck: true, lowConnects: 300, pauseReason: '' };
+let S = { linkedTabId: null, linkedTitle: '', status: 'idle', step: '', apiKey: '', human: { on: true, speed: 1 }, telegram: { chatId: '', token: '' }, autoSend: false, connectsCheck: true, stillBid: false, lowConnects: 300, pauseReason: '' };
 // With the Connects check off, sending still stops below this many Connects left.
 const CONNECTS_FLOOR = 30;
 // "Boost or no": clients who spent less than this get their past freelancers checked.
@@ -679,10 +679,11 @@ async function recordSent(rec) {
 }
 
 // A sent job leaves the Queue: its History record becomes visible.
+// patch: fields, or a function of the record returning them.
 async function releaseToHistory(it, patch) {
   const items = await historyItems();
   const h = findRecord(items, { jobId: it.jobId, title: it.body?.title });
-  if (h) Object.assign(h, { pendingBoost: false }, patch, { updatedAt: new Date().toISOString() });
+  if (h) Object.assign(h, { pendingBoost: false }, typeof patch === 'function' ? patch(h) : patch, { updatedAt: new Date().toISOString() });
   await chrome.storage.local.set({ history: items });
 }
 
@@ -747,14 +748,15 @@ async function processDueBoost() {
   if (!it) return;
   const title = it.body?.title || it.body?.url || 'job';
   try {
-    const [boost, why] = await boostCheck(it);
+    const [boost, why, boostTop] = await boostCheck(it);
     if (!boost) {
       await updateJob(it.seq, { boostDone: true, boostChecked: true, boostNote: 'no boost: ' + why });
       await releaseToHistory(it, {});
       await log(`⏭ No boost — ${why}: ${title}`);
       return;
     }
-    await updateJob(it.seq, { boostChecked: true, boostPhase: 'alerted', boostNote: 'confirmed: ' + why });
+    // The top bid read here is what a boost costs: added to the proposal's Connects on "Done".
+    await updateJob(it.seq, { boostChecked: true, boostPhase: 'alerted', boostNote: 'confirmed: ' + why, boostTop: boostTop ?? null });
     await telegram(['🚀 <b>Boost now</b>', `<a href="${esc(it.proposalUrl || it.body?.url)}">${esc(title)}</a>`, esc(why)]);
     await log(`🚀 Boost confirm passed — alert sent: ${title}`);
     await showInQueue(it.seq);
@@ -819,7 +821,7 @@ async function boostCheck(it) {
   // Leave edit mode without saving anything.
   await act('Click "Cancel" (nothing saved)', () => click({ text: 'Cancel', exact: true }));
   if (top.top > BOOST_TOP_MAX) return [false, `top boost ${top.top} Connects (over ${BOOST_TOP_MAX})`];
-  return [true, `${rules.total} proposals · not viewed · top boost ${top.top} Connects`];
+  return [true, `${rules.total} proposals · not viewed · top boost ${top.top} Connects`, top.top];
 }
 
 async function processNextJob(gen) {
@@ -940,6 +942,14 @@ async function applyJob(msg) {
   const rules = await activityRules(job);
   if (rules.drop) return ['dropped', rules.drop];
 
+  // Last check of bid or no bid: any preferred qualification marked with the red "!" → drop.
+  const quals = await act('Check "Preferred qualifications"', async () => {
+    const q = await up('qualifications');
+    if (q.items.length) await up('HU.scroll', { selector: 'ul.qualification-items' });
+    return { ...q, info: q.items.length ? q.items.map((x) => `${x.label}: ${x.value} ${x.met ? '✓' : '❗'}`).join(' · ') : 'none listed' };
+  });
+  if (quals.unmet.length) return ['dropped', `qualification not met — ${quals.unmet.map((x) => `${x.label}: ${x.value}`).join('; ')}`];
+
   // Boost or no: who this client hired before (client spent < $10K). All new freelancers →
   // drop; every experienced one from India/Pakistan/Philippines → "Odd job." alert and pause.
   await log('— Boost or no');
@@ -1009,6 +1019,16 @@ async function applyJob(msg) {
   // Connects left after sending: the form's "you'll have M Connects remaining" already has the
   // required N taken off (it equals the job page's "Available Connects" − N); fall back to that.
   const left = form.connectsAfter ?? (job.connectsAvailable != null && form.connectsRequired != null ? job.connectsAvailable - form.connectsRequired : null);
+  // After "Still bid" the limit follows the Connects on every job: back to the threshold (300)
+  // once there are at least that many left, the floor (30) while there are fewer.
+  if (S.stillBid && left != null && left >= S.lowConnects) {
+    S.connectsCheck = true;
+    S.stillBid = false;
+    await save();
+    await log(`Connects: ${left} left after this one — limit back to ${S.lowConnects}`);
+  } else if (S.stillBid) {
+    await log(`Connects: ${left ?? '?'} left after this one — limit stays ${CONNECTS_FLOOR} (Still bid)`);
+  }
   // Can't be sent at all: stop before filling.
   if (form.connectsWarning || (left != null && left < 0)) {
     await telegram([
@@ -1351,18 +1371,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         break;
       case 'stillBid':
         S.connectsCheck = false;
+        S.stillBid = true;
         setStatus('running', 'working the job queue');
-        await log(`Still bid: Connects check off — carrying on until fewer than ${CONNECTS_FLOOR} are left`);
+        await log(`Still bid: limit ${CONNECTS_FLOOR} while under ${S.lowConnects} Connects, back to ${S.lowConnects} once there are that many`);
         startCommandLoop();
         break;
       case 'charged':
         S.connectsCheck = true;
+        S.stillBid = false;
         setStatus('running', 'working the job queue');
         await log(`Charged: Connects check back on (at least ${S.lowConnects})`);
         startCommandLoop();
         break;
       case 'connectsCheck':
         S.connectsCheck = !!msg.on;
+        S.stillBid = false;
         await save();
         await log(`Connects check ${S.connectsCheck ? `on (at least ${S.lowConnects} left after sending)` : `off (alert only below ${CONNECTS_FLOOR})`}`);
         break;
@@ -1442,8 +1465,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         if (!it) throw new Error('job not in the queue');
         if ((it.boost?.at || null) === (it.handleBoostAt || null)) {
           await updateJob(msg.seq, { boostPhase: null, boostDone: true });
-          await releaseToHistory(it, { status: 'boosted', boostedAt: new Date().toISOString(), boostedAtExact: true });
-          await log(`Boosted — moved to History: ${it.body?.title || ''}`);
+          // Boosted at the top bid read by boost confirm: that many Connects on top of the proposal's.
+          const add = it.boostTop || 0;
+          await releaseToHistory(it, (h) => ({
+            status: 'boosted', boostedAt: new Date().toISOString(), boostedAtExact: true,
+            ...(add && h.boostConnects == null ? { proposalConnects: h.connects, boostConnects: add, connects: (h.connects || 0) + add } : {}),
+          }));
+          await log(`Boosted — moved to History${add ? ` (+${add} boost Connects)` : ''}: ${it.body?.title || ''}`);
         } else {
           await updateJob(msg.seq, { boostPhase: null });
           await log(`Boost moved to ${jstText(it.boost.at)} JST — kept in the Queue: ${it.body?.title || ''}`);

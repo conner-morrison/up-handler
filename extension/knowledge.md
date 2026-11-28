@@ -26,6 +26,9 @@ the visible label of the element.
   Opened Invites: "Sent:n Pending:n Accepted:n Declined:n".
 - Drop rules (user's): shortlisted > 0 → drop; interviews > 0 and invites = 0 → drop;
   interviews > 0 and interviews > accepted invites → drop.
+- "Preferred qualifications" (below Skills): rows like "Location: New Jersey, New York, Pennsylvania".
+  A red "!" after a row (title "You do not meet this qualification") = the user's profile doesn't
+  meet it. At least one red "!" → drop. This is the last check of bid or no bid.
 
 ### Private job — same URL, "Access denied" page
 Instead of the post, Upwork shows "Access denied — This job is private. Only freelancers invited
@@ -91,7 +94,8 @@ Connects (user confirmed this order).
 
 Messages in #Upwork_bid carry body {url, title, budget {amount, type}, proposal, screening_answers}.
 Each message goes through four stages, named by the user:
-1. **Bid or no bid**: open the job, read it (created time, Activity), apply the drop rules. The job
+1. **Bid or no bid**: open the job, read it (created time, Activity), apply the drop rules, and last
+   check Preferred qualifications (any red "!" → drop). The job
    is skipped or dropped here, or moves on.
 2. **Boost or no**: if the client's total spent is under $10K, open the freelancer name links in
    "Client's recent history" (same tab, `/freelancers/~<id>/`), at most 5, reading each profile's

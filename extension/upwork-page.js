@@ -162,6 +162,22 @@
     return null;
   }
 
+  // "Preferred qualifications": one row per qualification; a red "!" (text-danger, title
+  // "You do not meet this qualification") marks one the user's profile doesn't meet.
+  function qualifications() {
+    const items = [...document.querySelectorAll('ul.qualification-items > li')].filter(visible).map((li) => {
+      const bad = li.querySelector('.text-danger, [title^="You do not meet"]');
+      return {
+        kind: li.dataset.cy || null,
+        label: (li.querySelector('strong')?.textContent || '').trim().replace(/:$/, ''),
+        value: [...li.querySelectorAll(':scope > span:not(.icons)')].map((e) => e.textContent.trim()).join(' '),
+        met: !bad,
+        note: bad?.getAttribute('title') || null,
+      };
+    });
+    return { ok: true, items, unmet: items.filter((q) => !q.met) };
+  }
+
   function job() {
     const L = lines();
     const unavailable = jobUnavailable(L);
@@ -513,7 +529,7 @@
         await sleep(250);
       }
     }
-    const data = d.page === 'job' ? { ...job(), freelancers: historyFreelancers(), screen: await screenJob() } : d.page === 'profile' ? profile() : d.page === 'apply' ? apply() : d.page === 'proposals_list' ? proposalsList() : d.page === 'proposal' ? proposal() : { text: document.body.innerText.slice(0, 3000) };
+    const data = d.page === 'job' ? { ...job(), qualifications: qualifications(), freelancers: historyFreelancers(), screen: await screenJob() } : d.page === 'profile' ? profile() : d.page === 'apply' ? apply() : d.page === 'proposals_list' ? proposalsList() : d.page === 'proposal' ? proposal() : { text: document.body.innerText.slice(0, 3000) };
     return { ...d, data };
   }
 
@@ -621,5 +637,5 @@
     return out;
   }
 
-  window.__UP = { version: 1, editBoost, money, historyFreelancers, profile, boldify, activityDetails, screenJob, fillTextarea, detect, extract, job, apply, proposalsList, proposal, nextPage, goToPage, setField, setFixedMode, chooseOption, fillApply };
+  window.__UP = { version: 1, qualifications, editBoost, money, historyFreelancers, profile, boldify, activityDetails, screenJob, fillTextarea, detect, extract, job, apply, proposalsList, proposal, nextPage, goToPage, setField, setFixedMode, chooseOption, fillApply };
 })();
