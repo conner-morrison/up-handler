@@ -8,7 +8,11 @@
   const chance = (p) => Math.random() < p;
   const pick = (...xs) => xs[Math.floor(Math.random() * xs.length)];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms * HU.speed));
-  const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+  // Chrome stops animation frames in a hidden tab; a timer keeps every move finishing anyway.
+  const frame = () => new Promise((r) => {
+    const t = setTimeout(r, 50);
+    requestAnimationFrame(() => { clearTimeout(t); r(); });
+  });
   const TAU = Math.PI * 2;
 
   // ---------- pointer ----------
@@ -361,6 +365,26 @@
     return { ok: true, top: Math.round(sc.scrollTop), view, height: sc.scrollHeight, atEnd: sc.scrollTop + view >= sc.scrollHeight - 2 };
   }
 
+  // Where the page is scrolled to (the screen reader's scroll memory works from this).
+  function metrics() {
+    const sc = scroller();
+    const view = sc === document.scrollingElement ? innerHeight : sc.clientHeight;
+    return { ok: true, top: Math.round(sc.scrollTop), view, height: sc.scrollHeight, info: `scrollY=${Math.round(sc.scrollTop)}` };
+  }
+
+  // To y px from the top, or (from: 'bottom') with the viewport's top y px above the page end.
+  async function scrollTo({ y = 0, from = 'top' } = {}) {
+    const sc = scroller();
+    const m = metrics();
+    await scrollBy((from === 'bottom' ? m.height - y : y) - sc.scrollTop, sc);
+    return metrics();
+  }
+
+  async function scrollExact(dy) {
+    await scrollBy(dy);
+    return metrics();
+  }
+
   // ---------- clicking ----------
 
   const visible = (el) => {
@@ -409,6 +433,30 @@
     if (danger.test(label(el)) && !q.confirm) return { ok: false, blocked: true, info: `blocked "${label(el)}": resend with confirm:true to really click it` };
     await press(el);
     return { ok: true, info: `clicked <${el.tagName.toLowerCase()}> "${label(el).slice(0, 60)}"` };
+  }
+
+  // Clicks at a screen position found in a screenshot. The only thing looked at is the label of
+  // the button under that point, as a safety check: Send / Withdraw / Save need confirm.
+  async function clickAt({ x, y, confirm }) {
+    const hit = document.elementFromPoint(x, y);
+    if (!hit) return { ok: false, info: `nothing at ${x},${y}` };
+    const el = hit.closest('button, a, [role=button], label, input, textarea, select, [role=option], [role=tab], [role=menuitem], [role=radio], [role=combobox], [contenteditable=true]') || hit;
+    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { ok: false, info: 'disabled' };
+    const danger = /^(send for .*connects|submit.*|withdraw.*|save|set bid|apply with vollna|accept.*offer.*|decline.*)$/;
+    if (danger.test(label(el)) && !confirm) return { ok: false, blocked: true, info: `blocked "${label(el)}": needs confirm` };
+    await moveTo(x, y);
+    if (HU.on && chance(0.2)) shake();
+    if (HU.on) await sleep(rand(70, 260));
+    mouse('pointerdown', hit, x, y, { pointerType: 'mouse', isPrimary: true });
+    mouse('mousedown', hit, x, y);
+    if (HU.on) await sleep(rand(45, 130));
+    mouse('pointerup', hit, x, y, { pointerType: 'mouse', isPrimary: true });
+    mouse('mouseup', hit, x, y);
+    // Icons (SVG shapes) have no click(): click the element around them, or send the event there.
+    if (el instanceof HTMLElement) el.click();
+    else mouse('click', hit, x, y);
+    if (el.matches('input, textarea, [contenteditable=true]')) el.focus();
+    return { ok: true, info: `clicked at ${Math.round(x)},${Math.round(y)}` };
   }
 
   // ---------- typing ----------
@@ -473,5 +521,16 @@
     return { ok: true, info: `typed ${String(q.text).length} chars into ${q.selector || el.tagName.toLowerCase()}` };
   }
 
-  Object.assign(HU, { moveTo, idle, scroll, scrollBy, scrollStep, scrollIntoView, find, press, click, type, typeText, sleep, rand });
+  // The whole value at once into the box just clicked (money boxes reformat on every keystroke).
+  function put({ value }) {
+    const el = document.activeElement;
+    if (!el || !el.matches('input, textarea')) return { ok: false, info: 'no text box is focused' };
+    setValue(el, String(value));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    el.blur();
+    el.dispatchEvent(new FocusEvent('focusout', { bubbles: true }));
+    return { ok: true, info: `set ${String(value).length} chars` };
+  }
+
+  Object.assign(HU, { moveTo, idle, scroll, scrollBy, scrollStep, scrollIntoView, metrics, scrollTo, scrollExact, find, press, click, clickAt, type, typeText, put, sleep, rand });
 })();

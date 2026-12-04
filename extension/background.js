@@ -1,7 +1,7 @@
 // Up Handler — background service worker.
-// Drives the linked tab itself (navigate / click / type / scroll / wait).
-// Only image analysis goes to AI: the local bridge (Claude Code session) or,
-// once an API key is saved, the Anthropic API directly.
+// Drives the linked tab itself (navigate / click / type / scroll / wait). Pages are read only from
+// screenshots (screen.js): Claude reads each capture and returns values and click positions —
+// via the Anthropic API once a key is saved in Settings, else via the local bridge.
 
 const BRIDGE = 'http://127.0.0.1:8765';
 const MODEL = 'claude-opus-5-5';
@@ -137,6 +137,24 @@ function boostPlan(created, clientNew) {
 }
 
 // "$1.2K" / "$350" / "$2M" → dollars (null if no amount).
+// The server sends an hourly rate and a fixed budget for each job; the form's own type (hourly /
+// fixed price) decides which goes in. The old single budget {type, amount} counts only when its
+// type matches. Returns { hourly, fixed } (numbers or null).
+function bidAmounts(b) {
+  const n = (...vs) => {
+    for (const v of vs) {
+      const x = typeof v === 'number' ? v : dollars(v);
+      if (x != null && x > 0) return x;
+    }
+    return null;
+  };
+  const bu = b.budget || {};
+  return {
+    hourly: n(b.hourly_rate, b.hourlyRate, b.hourly, b.rate, bu.hourly_rate, bu.hourlyRate, bu.hourly, bu.type === 'hourly' ? bu.amount : null),
+    fixed: n(b.fixed_budget, b.fixedBudget, b.fixed, b.fixed_price, bu.fixed_budget, bu.fixedBudget, bu.fixed, bu.type === 'fixed' ? bu.amount : null),
+  };
+}
+
 function dollars(t) {
   const m = String(t || '').match(/\$([\d.,]+)\s*([KM])?/i);
   return m ? Math.round(parseFloat(m[1].replace(/,/g, '')) * ({ K: 1e3, M: 1e6 }[(m[2] || '').toUpperCase()] || 1)) : null;
@@ -177,10 +195,12 @@ function postBridge(path, body) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Blocks while paused, throws when stopped. Called between every step.
+// Blocks while paused, throws when stopped. Called between every step. `manual` > 0 while a
+// button outside a run (History → Refresh) drives the tab.
+let manual = 0;
 async function checkpoint() {
   while (S.status === 'paused') await cancellable(sleep(300));
-  if (S.status === 'stopped' || S.status === 'idle') throw new Stopped();
+  if (!manual && (S.status === 'stopped' || S.status === 'idle')) throw new Stopped();
 }
 
 async function step(name, fn) {
@@ -225,38 +245,7 @@ async function navigate(url) {
   await chrome.tabs.update(tab.id, { url });
   await loaded;
   await sleep(1500); // let SPA hydrate
-  await humanGate(url);
   return { info: url };
-}
-
-// Login page, logged-out header or a "verify you are human" check in place of the page.
-function pageGate() {
-  const u = location.href;
-  const t = `${document.title}\n${(document.body?.innerText || '').slice(0, 4000)}`;
-  if (/^\/(ab\/account-security\/login|login)\b/i.test(location.pathname) || /^accounts\./i.test(location.host) || /^Log in to Upwork$/im.test(t)) return { kind: 'login page', url: u };
-  if (/^(Verify you are human|Just a moment\.\.\.|Press (and|&) hold)/im.test(t) || /Checking (if the site connection is secure|your browser)|needs to review the security of your connection/i.test(t) ||
-    document.querySelector('iframe[src*="challenges.cloudflare.com"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], #challenge-form, [name="cf-turnstile-response"]')) return { kind: 'human check', url: u };
-  if (/^Log in$/im.test(t) && /^Sign up$/im.test(t)) return { kind: 'logged out', url: u };
-  return null;
-}
-
-// On a gate: Telegram alert; while running, pause until a person has dealt with it and resumes.
-async function humanGate(url) {
-  let g = await inPage(pageGate);
-  while (g) {
-    await telegram(['🔐 <b>Login / human check</b>', `${esc(g.kind)} on <a href="${esc(g.url)}">${esc(url)}</a>`, S.status === 'running' ? 'Paused — sort it out in the linked tab, then Resume.' : '']);
-    await log(`🔐 ${g.kind} on ${g.url}`, 'error');
-    if (S.status !== 'running') return; // teach mode / idle: alert only
-    setStatus('paused', `${g.kind} — sort it out, then Resume`, 'humanCheck');
-    await checkpoint();
-    // Logging in can land elsewhere: open the page again, then look once more.
-    const tab = await linkedTab();
-    const loaded = waitForLoad(tab.id);
-    await chrome.tabs.update(tab.id, { url });
-    await loaded;
-    await sleep(1500);
-    g = await inPage(pageGate);
-  }
 }
 
 async function inPage(func, ...args) {
@@ -265,17 +254,18 @@ async function inPage(func, ...args) {
   return r && r.result;
 }
 
-// Calls a function of the page helpers, injected on demand: "HU.x" from human.js
-// (human-like pointer/scroll/typing), plain "x" from upwork-page.js (Upwork knowledge).
+// Calls "HU.x" from human.js (human-like pointer / scroll / typing), injected on demand.
 async function up(fn, ...args) {
   const tab = await linkedTab();
-  await cancellable(chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['human.js', 'upwork-page.js'] }));
+  await cancellable(chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['human.js'] }));
   const [r] = await cancellable(chrome.scripting.executeScript({
     target: { tabId: tab.id },
     func: (path, a, human) => {
       Object.assign(window.__HU, human);
-      const [obj, name] = path.startsWith('HU.') ? [window.__HU, path.slice(3)] : [window.__UP, path];
-      return obj[name](...a);
+      // A page error comes back as a result instead of an empty answer.
+      return Promise.resolve()
+        .then(() => window.__HU[path.replace(/^HU\./, '')](...a))
+        .catch((e) => ({ ok: false, info: 'page error: ' + e.message }));
     },
     args: [fn, args, S.human],
   }));
@@ -324,55 +314,6 @@ async function screenshot() {
 
 // ---------- functions injected into the page (must be self-contained) ----------
 
-function pageClick(q, onlyCheck) {
-  const visible = (el) => {
-    const r = el.getBoundingClientRect();
-    const s = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none';
-  };
-  const label = (el) => (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase().replace(/\s+/g, ' ');
-  let els;
-  if (q.selector) {
-    els = [...document.querySelectorAll(q.selector)];
-  } else {
-    const t = String(q.text).trim().toLowerCase();
-    const cands = [...document.querySelectorAll('button, a, [role=button], input[type=submit], input[type=button], label, [role=tab], [role=option], [role=menuitem]')];
-    const exactHits = cands.filter((el) => label(el) === t);
-    els = q.exact || exactHits.length ? exactHits : cands.filter((el) => label(el).includes(t));
-  }
-  const el = els.filter(visible)[q.index || 0];
-  if (onlyCheck) return { ok: !!el };
-  if (!el) return { ok: false, info: `not found: ${q.selector || q.text}` };
-  if (el.disabled || el.getAttribute('aria-disabled') === 'true') return { ok: false, info: 'element disabled' };
-  // Buttons that spend Connects or change a live proposal need an explicit confirm.
-  const danger = /^(send for .*connects|submit.*|withdraw.*|save|set bid|apply with vollna|accept.*offer.*|decline.*)$/;
-  if (danger.test(label(el)) && !q.confirm) return { ok: false, blocked: true, info: `blocked "${label(el)}": resend with confirm:true to really click it` };
-  el.scrollIntoView({ block: 'center' });
-  const p = document.getElementById('__uh_pointer');
-  if (p) {
-    const r = el.getBoundingClientRect();
-    p.style.transform = `translate(${r.left + r.width / 2}px, ${r.top + r.height / 2}px)`;
-  }
-  el.click();
-  return { ok: true, info: `clicked <${el.tagName.toLowerCase()}> "${label(el).slice(0, 60)}"` };
-}
-
-function pageScan() {
-  const out = [];
-  const sel = 'a[href], button, input, textarea, select, [role=button], [contenteditable=true]';
-  for (const el of document.querySelectorAll(sel)) {
-    const r = el.getBoundingClientRect();
-    if (!r.width || !r.height) continue;
-    const id = el.id ? `#${el.id}` : '';
-    const name = el.getAttribute('name') ? `[name="${el.getAttribute('name')}"]` : '';
-    const aria = el.getAttribute('aria-label') ? ` aria="${el.getAttribute('aria-label')}"` : '';
-    const text = (el.innerText || el.value || el.placeholder || '').trim().replace(/\s+/g, ' ').slice(0, 70);
-    out.push(`${el.tagName.toLowerCase()}${id}${name}${el.type ? `(${el.type})` : ''}${aria} "${text}"`);
-    if (out.length >= 200) break;
-  }
-  return { ok: true, url: location.href, title: document.title, elements: out };
-}
-
 // Draws a visible fake mouse pointer (real cursor can't be moved by extensions).
 function pageShowPointer({ x, y, hide }) {
   let p = document.getElementById('__uh_pointer');
@@ -393,13 +334,6 @@ function pageShowPointer({ x, y, hide }) {
   return { ok: true, info: `pointer at ${Math.round(px)},${Math.round(py)}` };
 }
 
-function pageText() {
-  return { ok: true, url: location.href, text: document.body.innerText.slice(0, 30000) };
-}
-
-const click = (q) => up('HU.click', q);
-const exists = (q) => inPage(pageClick, q, true);
-
 // ---------- AI image analysis ----------
 
 async function analyzeImage(question, imageDataUrl) {
@@ -414,13 +348,11 @@ async function upworkKnowledge() {
   return knowledge;
 }
 
-// What kind of Upwork page the linked tab shows, as context for the model.
+// Which page the linked tab shows (its address), as context for the model.
 async function pageContext() {
   try {
-    const d = await up('detect');
-    return `Current page: ${d.page}${d.jobType ? ' (' + d.jobType + ')' : ''}${d.editMode ? ', edit mode' : ''} — ${d.url}`;
-  } catch (e) {
-    if (e instanceof Stopped) throw e;
+    return `Current page: ${(await linkedTab()).url}`;
+  } catch {
     return '';
   }
 }
@@ -474,35 +406,27 @@ async function execCommand(cmd) {
     case 'navigate':
       return navigate(cmd.url);
     case 'click': {
-      const r = await retry(() => click(cmd), cmd.timeout ?? 10000);
-      if (!r.ok) throw new Error(r.info);
-      return r;
+      // {x, y} = a screen position; {target} = described in words, found on the screen first.
+      let pt = cmd.x != null ? { x: cmd.x, y: cmd.y } : null;
+      if (!pt) pt = (await see(`Find ${cmd.target}.`, { at: POINT(String(cmd.target)) })).at;
+      return clickAt(pt, cmd.target || 'click', !!cmd.confirm);
     }
     case 'type': {
-      const r = await up('HU.type', cmd);
+      // {text} into the focused box, or {target, text}: click that box first.
+      if (cmd.target) {
+        const pt = (await see(`Find ${cmd.target}.`, { at: POINT(String(cmd.target)) })).at;
+        return typeAt(pt, cmd.target, cmd.text);
+      }
+      const r = await up('HU.type', { text: cmd.text });
       if (!r.ok) throw new Error(r.info);
       return r;
     }
     case 'scroll':
-      return up('HU.scroll', cmd);
+      if (cmd.to === 'top' || cmd.to === 'bottom') return up('HU.scrollTo', { from: cmd.to, y: cmd.to === 'top' ? 0 : (await up('HU.metrics')).view });
+      return up('HU.scrollExact', cmd.y ?? 600);
     case 'wait':
       await sleep(cmd.ms ?? 1000);
       return { info: `${cmd.ms ?? 1000}ms` };
-    case 'waitFor': {
-      const r = await retry(() => exists(cmd), cmd.timeout ?? 15000);
-      if (!r.ok) throw new Error(`timed out waiting for ${cmd.selector || cmd.text}`);
-      return { info: 'found' };
-    }
-    case 'scan': {
-      const r = await inPage(pageScan);
-      await postBridge('/report', { id: cmd.id, kind: 'scan', data: r });
-      return { info: `${r.elements.length} elements on ${r.url}` };
-    }
-    case 'text': {
-      const r = await inPage(pageText);
-      await postBridge('/report', { id: cmd.id, kind: 'text', data: r });
-      return { info: `${r.text.length} chars from ${r.url}` };
-    }
     case 'screenshot': {
       const tab = await linkedTab();
       await postBridge('/image', { id: cmd.id || 'shot-' + Date.now(), image: await screenshot(), url: tab.url });
@@ -528,53 +452,58 @@ async function execCommand(cmd) {
       }
       return { info: `${n} screens captured (page height ${m.height}px, viewport ${m.view}px)` };
     }
-    // ----- Upwork knowledge (upwork-page.js) -----
-    case 'detect': {
-      const d = await up('detect');
-      return { info: `${d.page}${d.jobType ? ' / ' + d.jobType : ''}${d.editMode ? ' / edit mode' : ''}` };
-    }
-    case 'extract': {
-      const r = await up('extract');
+    // ----- screen reading (screen.js) -----
+    case 'look': {
+      // {task, fields?: JSON-schema properties, key?, what?, from?, absent?} → JSON report.
+      const fields = cmd.fields || { answer: STR('the answer') };
+      const r = cmd.what ? await lookAt(cmd.key || null, cmd.what, cmd.task || '', fields, { from: cmd.from || 'top', absent: !!cmd.absent }) : await see(cmd.task || 'Describe this screen.', fields);
       await postBridge('/report', { id: cmd.id, kind: 'json', data: r });
-      return { info: `extracted ${r.page}${r.jobType ? ' / ' + r.jobType : ''}` };
+      return { info: `screen: ${r.screen}` };
     }
-    case 'collectProposals': {
+    case 'proposals': {
       const all = await collectAllProposals();
       await mergeHistory(all);
       await postBridge('/report', { id: cmd.id, kind: 'json', data: all });
-      return { info: `${all.active.length} active, ${all.submitted.length}/${all.submittedCount} submitted collected` };
+      return { info: `${all.active.length} active, ${all.submitted.length} submitted` };
     }
-    case 'page': {
-      const r = await up('goToPage', cmd.n);
-      if (!r.ok) throw new Error(r.info);
-      return r;
+    case 'spots': {
+      if (cmd.forget) await chrome.storage.local.remove('spots');
+      const spots = await spotsAll();
+      await postBridge('/report', { id: cmd.id, kind: 'json', data: spots });
+      return { info: `${Object.keys(spots).length} remembered spots` };
     }
-    case 'nextPage': {
-      const r = await up('nextPage');
-      if (!r.ok) throw new Error(r.info);
-      return r;
+    case 'markSent': {
+      // {seq, proposalUrl, connects}: a proposal sent by hand → Sent, keeping its boost time
+      // (not boosted yet), and in History (shown there once the boost is dealt with).
+      const it = (await inbox()).find((m) => m.seq === cmd.seq);
+      if (!it) throw new Error('job not in the queue');
+      const jobId = jobIdOf(it.body?.url || it.fields?.url);
+      const pid = (String(cmd.proposalUrl || '').match(/proposals\/(\d+)/) || [])[1] || null;
+      const proposalUrl = pid ? `https://www.upwork.com/nx/proposals/${pid}` : null;
+      await updateJob(cmd.seq, { state: 'sent', note: 'sent by hand', jobId, proposalUrl, boostDone: false, boostChecked: false, boostPhase: null, boostNote: '' });
+      await recordSent({
+        pendingBoost: !!it.boost?.at,
+        proposalId: pid,
+        jobId,
+        title: it.body?.title,
+        url: proposalUrl || it.body?.url,
+        date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
+        connects: cmd.connects ?? null,
+        sentAt: new Date().toISOString(),
+        created: it.created || null,
+      });
+      await log(`Marked sent by request: ${it.body?.title || cmd.seq}${it.boost?.at ? ' · boost ' + jstText(it.boost.at) + ' JST, not boosted yet' : ' · no boost time'}`);
+      return { info: `job ${cmd.seq} sent` };
     }
-    case 'setField': {
-      const r = await up('setField', cmd.selector, cmd.value);
-      if (!r.ok) throw new Error(r.info);
-      return r;
-    }
-    case 'fixedMode': {
-      const r = await up('setFixedMode', cmd.mode || 'project');
-      if (!r.ok) throw new Error(r.info);
-      return r;
-    }
-    case 'select': {
-      const r = await up('chooseOption', cmd.question, cmd.option || null);
-      if (!r.ok) throw new Error(r.info);
-      return r;
-    }
-    case 'fillProposal': {
-      // {bid | hourlyRate, duration, coverLetter, answers: [...], fixedMode}. Never submits.
-      const r = await up('fillApply', cmd);
-      if (r.form) await postBridge('/report', { id: cmd.id, kind: 'json', data: r.form });
-      if (!r.ok) throw new Error(r.info);
-      return { info: r.info };
+    case 'requeue': {
+      // {seqs: [...], body?: {...}}: those queue jobs back to Waiting (e.g. failed ones, to be tried
+      // again); `body` changes fields of the job message first (e.g. {hourly_rate: 80}).
+      const items = await inbox();
+      const hit = items.filter((m) => (cmd.seqs || []).includes(m.seq));
+      hit.forEach((m) => Object.assign(m, { state: 'new', note: '', updatedAt: new Date().toISOString(), body: { ...(m.body || {}), ...(cmd.body || {}) } }));
+      await chrome.storage.local.set({ inbox: items });
+      await log(`↩ Back to Waiting by request: ${hit.map((m) => m.body?.title || m.seq).join(', ') || 'none found'}`);
+      return { info: `${hit.length} job(s) back to Waiting` };
     }
     case 'analyze': {
       const answer = await analyzeImage(cmd.question || 'Describe this page.');
@@ -631,35 +560,25 @@ function startCommandLoop() {
 
 const boostStatus = (badge) => (/outbid/i.test(badge || '') ? 'outbid' : /^Boosted/i.test(badge || '') ? 'boosted' : '');
 
-// Active + every page of Submitted proposals, read in the linked tab.
-async function collectAllProposals(guard = checkpoint) {
-  const tab = await linkedTab();
-  if (!/\/nx\/proposals\/?$/.test(new URL(tab.url).pathname)) await navigate('https://www.upwork.com/nx/proposals/');
-  const r = await retry(async () => {
-    const x = await up('proposalsList');
-    return { ok: x.submitted.length > 0 || x.submittedCount === 0, x };
-  }, 15000, 700, guard);
-  if (r.x.page.current !== 1) await up('goToPage', 1);
-  const first = await up('proposalsList');
-  const all = { ...first, submitted: [...first.submitted] };
-  for (let p = 2; p <= first.page.total; p++) {
-    await guard();
-    const n = await up('nextPage');
-    if (!n.ok) throw new Error(n.info);
-    await sleep(500);
-    all.submitted.push(...(await up('proposalsList')).submitted);
-  }
-  delete all.page;
-  return all;
-}
-
 async function historyItems() {
   return (await chrome.storage.local.get('history')).history || [];
 }
 
 function findRecord(items, r) {
-  return items.find((h) => (r.proposalId && h.proposalId === r.proposalId) || (r.jobId && h.jobId === r.jobId) || h.title === r.title);
+  return items.find((h) => (r.proposalId && h.proposalId === r.proposalId) || (r.jobId && h.jobId === r.jobId) || sameTitle(h.title, r.title));
 }
+
+// Titles read off the screen can be cut short with "…": compare letters and digits only, and a
+// shortened one by its start.
+function sameTitle(a, b) {
+  const n = (t) => String(t || '').toLowerCase().replace(/…|\.\.\.$/g, '').replace(/[^a-z0-9]+/g, '');
+  const x = n(a);
+  const y = n(b);
+  if (!x || !y) return false;
+  return x === y || (Math.min(x.length, y.length) >= 20 && (x.startsWith(y) || y.startsWith(x)));
+}
+
+const jobIdOf = (u) => (String(u || '').match(/~0[0-9a-z]+/i) || [null])[0];
 
 // Upwork's lists into the history: viewed and interview only ever switch on.
 async function mergeHistory(all) {
@@ -801,42 +720,31 @@ async function showInQueue(seq) {
   }
 }
 
-// Returns [true, summary] when every check passes, else [false, reason].
+// Returns [true, summary, top bid] when every check passes, else [false, reason].
 async function boostCheck(it) {
   const b = it.body || {};
   await log(`— Boost confirm: ${b.title || b.url}`);
   await step(`Open job: ${b.title || b.url}`, () => navigate(b.url));
   const job = await readJob();
   if (job.unavailable) return [false, job.unavailable === 'closed' ? 'job is no longer available' : 'job is not viewable (private)'];
-  const rules = await activityRules(job);
+  const rules = await activityRules();
   if (rules.drop) return [false, rules.drop];
   if (rules.total < BOOST_MIN_PROPOSALS) return [false, `${rules.total} proposals (under ${BOOST_MIN_PROPOSALS})`];
 
   await act('Open "Proposals and offers"', () => navigate('https://www.upwork.com/nx/proposals/'));
-  const all = await step('Find the proposal in Active / Submitted', async () => {
-    const x = await collectAllProposals();
-    return { ...x, info: `${x.active.length} active, ${x.submitted.length} submitted` };
+  const found = await step('Find the proposal in Active / Submitted', async () => {
+    let hit = null;
+    const all = await collectAllProposals((r) => sameTitle(r.title, b.title) && (hit = r));
+    return { hit, info: hit ? `${hit.section}${hit.viewedByClient ? ', viewed by client' : ''}` : `not found in ${all.active.length} active / ${all.submitted.length} submitted` };
   });
-  const pid = (it.proposalUrl || '').match(/proposals\/(\d+)/)?.[1];
-  const match = (r) => (pid && r.proposalId === pid) || (r.title && r.title === b.title);
-  if (all.active.some(match)) return [false, 'in Active proposals (client is chatting)'];
-  const row = all.submitted.find(match);
+  const row = found.hit;
   if (!row) throw new Error('not found in Active or Submitted proposals');
+  if (row.section === 'active') return [false, 'in Active proposals (client is chatting)'];
   if (row.viewedByClient) return [false, 'viewed by client'];
 
-  await act('Open the proposal', () => navigate(row.url || it.proposalUrl));
-  await act('Click "Edit proposal"', async () => {
-    const r = await retry(() => click({ text: 'Edit proposal', exact: true }), 15000);
-    if (!r.ok) throw new Error('Edit proposal button not found');
-    return r;
-  });
-  const top = await step('Read the top boost bid', async () => {
-    const r = await retry(() => up('editBoost'), 15000, 700);
-    if (!r.ok) throw new Error(r.info);
-    return r;
-  });
-  // Leave edit mode without saving anything.
-  await act('Click "Cancel" (nothing saved)', () => click({ text: 'Cancel', exact: true }));
+  if (it.proposalUrl) await act('Open the proposal', () => navigate(it.proposalUrl));
+  else await act('Open the proposal', () => clickAt(row.at, row.title));
+  const top = await readEditBoost();
   if (top.top > BOOST_TOP_MAX) return [false, `top boost ${top.top} Connects (over ${BOOST_TOP_MAX})`];
   return [true, `${rules.total} proposals · not viewed · top boost ${top.top} Connects`, top.top];
 }
@@ -861,6 +769,8 @@ async function processNextJob(gen) {
     await setJobState(next.seq, 'failed', e.message);
     await log(`✗ ${title}: ${e.message}`, 'error');
     postBridge('/result', { id: 'job-' + next.seq, ok: false, info: e.message });
+    // An unexpected error: tell a person; the run carries on with the next job.
+    await telegram(['❌ <b>Job failed</b>', esc(e.message), `Job: <a href="${esc(next.body?.url || '')}">${esc(title)}</a>`]);
   }
 }
 
@@ -870,52 +780,67 @@ async function act(name, fn) {
   return step(name, fn);
 }
 
-// A page call that must report ok.
-async function upOk(fn, ...args) {
-  const r = await up(fn, ...args);
-  if (!r || !r.ok) throw new Error((r && r.info) || `${fn} failed`);
-  return r;
-}
-
-// Reads the open job page; "Activity on this job" renders a moment after the rest.
+// Reads the job post from the screen: the top (title, Posted, Apply now, Connects), then About
+// the client, which with "Posted …" gives the created time.
 async function readJob() {
-  return step('Read the job details', async () => {
-    const r = await retry(async () => {
-      const j = await up('job');
-      return { ok: !!j.activity || !!j.unavailable, j };
-    }, 8000, 500);
-    const j = r.j;
-    if (j.unavailable) return { ...j, info: j.note };
-    return { ...j, info: `${j.jobType || '?'}, ${j.connectsRequired} Connects, posted ${j.posted || '?'}` };
+  const top = await step('Read the job post', async () => {
+    const a = await readJobTop();
+    const info = a.screen === 'job_private' ? 'private job' : a.screen === 'job_closed' ? '"This job is no longer available."' : `${a.jobType || '?'}, ${a.connectsRequired ?? '?'} Connects, ${a.posted || 'posted ?'}`;
+    return { ...a, info };
   });
+  if (!['job', 'job_private', 'job_closed'].includes(top.screen)) throw new Error(`the job post is not on the screen (${top.screen})`);
+  const job = {
+    ...top,
+    jobId: jobIdOf((await linkedTab()).url),
+    unavailable: top.screen === 'job_private' ? 'private' : top.screen === 'job_closed' ? 'closed' : null,
+    canApply: !!top.applyNow,
+    client: null,
+    created: null,
+  };
+  if (job.unavailable === 'private') return job;
+  job.client = await act('Read "About the client"', async () => {
+    const c = await readClient();
+    return { ...c, info: [c.city, c.country, c.localTime, c.totalSpent && c.totalSpent + ' spent'].filter(Boolean).join(' · ') };
+  });
+  job.created = createdTime(job.posted, job.client);
+  return job;
 }
 
 // Drop rules from "Activity on this job", one look at a time. Returns { drop: reason | null,
 // total: proposals (unopened + opened + shortlisted + archived) }.
-async function activityRules(job) {
-  const interviews = job.activity?.interviews ?? 0;
-  const invites = job.activity?.invites ?? 0;
-  await act('Go to "Activity on this job"', () => up('HU.scroll', { selector: '[data-test="proposals-insights-v2-job-activity-section"]' }));
-  const pr = await act('Open "Proposals" and read shortlisted', async () => {
-    const rows = (await up('activityDetails', ['proposals'])).proposals || [];
-    const n = {};
-    for (const k of ['unopened', 'opened', 'shortlisted', 'archived']) {
-      const i = rows.indexOf(k);
-      if (i > 0) n[k] = Number(String(rows[i - 1]).replace(/[^0-9]/g, ''));
-    }
-    if (n.shortlisted == null) throw new Error('could not read the shortlisted number');
-    const total = Object.values(n).reduce((a, x) => a + x, 0);
-    return { n: n.shortlisted, total, info: `${n.shortlisted} shortlisted · ${total} proposals` };
+async function activityRules() {
+  const a = await act('Go to "Activity on this job"', async () => {
+    const x = await readActivity();
+    return { ...x, info: `proposals ${x.proposals ?? '?'} · invites ${x.invites ?? '?'} · interviews ${x.interviews ?? '?'}` };
   });
+  const pr = await act('Open "Proposals" and read shortlisted', async () => {
+    await clickAt(a.proposalsToggle, 'Proposals toggle');
+    await sleep(700);
+    const d = await readProposalsDetails();
+    if (d.shortlisted == null) throw new Error('could not read the shortlisted number');
+    const total = ['unopened', 'opened', 'shortlisted', 'archived'].reduce((n, k) => n + (d[k] || 0), 0);
+    return { ...d, total, info: `${d.shortlisted} shortlisted · ${total} proposals` };
+  });
+  const interviews = a.interviews ?? 0;
+  const invites = a.invites ?? 0;
   const out = { drop: null, total: pr.total };
-  if (pr.n > 0) return { ...out, drop: `${pr.n} shortlisted` };
+  if (pr.shortlisted > 0) return { ...out, drop: `${pr.shortlisted} shortlisted` };
   if (interviews > 0) {
     if (!invites) return { ...out, drop: `${interviews} interview(s) with no invites` };
     const accepted = await act('Open "Invites" and read accepted', async () => {
-      const rows = (await up('activityDetails', ['invites'])).invites || [];
-      const m = rows.map((l) => l.match(/^Accepted:\s*(\d+)/i)).find(Boolean);
-      if (!m) throw new Error('could not read accepted invites');
-      return { n: +m[1], info: `${+m[1]} accepted of ${invites} invites, ${interviews} interviews` };
+      // Find the Invites row afresh (it moved when Proposals opened); one more click if the
+      // details don't show after the first.
+      let d = null;
+      for (let i = 0; i < 2 && d?.accepted == null; i++) {
+        const row = await findInvitesRow();
+        if (!row.invitesOpen) {
+          await clickAt(row.invitesToggle || pr.invitesToggle || a.invitesToggle, 'Invites toggle');
+          await sleep(900);
+        }
+        d = await readInvitesDetails().catch((e) => (e instanceof Stopped ? Promise.reject(e) : null));
+      }
+      if (d?.accepted == null) throw new Error('could not read accepted invites');
+      return { n: d.accepted, info: `${d.accepted} accepted of ${invites} invites, ${interviews} interviews` };
     });
     if (interviews > accepted.n) return { ...out, drop: `${interviews} interviews > ${accepted.n} accepted invites` };
   }
@@ -923,7 +848,8 @@ async function activityRules(job) {
 }
 
 // Two stages per job: "bid or no bid" (open the job, read it, drop rules) and
-// "bid" (Apply now → fill the form → Send, sent only with auto-send on).
+// "bid" (Apply now → fill the form → Send, sent only with auto-send on). Every read is a look at
+// the screen; every click goes to a position found there.
 async function applyJob(msg) {
   const b = msg.body || {};
   const url = b.url || msg.fields?.url;
@@ -932,40 +858,42 @@ async function applyJob(msg) {
   await log(`— Bid or no bid: ${b.title || url}`);
   await step(`Open job: ${b.title || url}`, () => navigate(url));
 
-  // Like a person: look over the post, then read it.
+  // Like a person: look over the post, then read it from the top.
   await act('Look over the job post', async () => {
-    const u = (await up('job')).unavailable;
-    if (u) return { info: u === 'closed' ? '"This job is no longer available."' : 'no job post shown' };
     const n = Math.round(rand(1, 3));
     for (let i = 0; i < n; i++) {
-      await up('HU.scroll', { y: rand(250, 650) });
+      await up('HU.scrollExact', Math.round(rand(250, 650)));
       await sleep(rand(700, 2200) * S.human.speed);
     }
     return { info: `scrolled ${n}×` };
   });
   const job = await readJob();
   // When the job was created (from "Posted … ago" and the client's local time), kept with the job.
-  if (job.created) {
-    const items = await inbox();
-    const it = items.find((m) => m.seq === msg.seq);
-    if (it) it.created = job.created;
-    await chrome.storage.local.set({ inbox: items });
+  // A second visit (a retry) reads a rougher "1 hour ago": an earlier, finer reading is kept.
+  const FINE = ['second', 'minute', 'hour', 'day', 'week', 'month', 'year'];
+  const before = msg.created;
+  if (job.created && before?.iso && FINE.indexOf(before.precision) < FINE.indexOf(job.created.precision)) {
+    await log(`Job created: keeping the earlier reading (${before.from}) over "${job.created.from}"`);
+    job.created = before;
+  } else if (job.created) {
+    await updateJob(msg.seq, { created: job.created });
     await log(`Job created ${job.created.clientLocal ? job.created.clientLocal + ' ' + job.created.clientZone + ' (client, ' + job.created.clientPlace + ') · ' : ''}${job.created.jst} — from "${job.created.from}"`);
   }
   if (job.unavailable === 'private') return ['dropped', 'private job — only invited freelancers can view it'];
   if (job.unavailable === 'closed') return ['dropped', 'job is no longer available'];
   if (!job.canApply) return ['skipped', 'no Apply now button (already applied or closed)'];
 
-  const rules = await activityRules(job);
+  const rules = await activityRules();
   if (rules.drop) return ['dropped', rules.drop];
 
   // Last check of bid or no bid: any preferred qualification marked with the red "!" → drop.
   const quals = await act('Check "Preferred qualifications"', async () => {
-    const q = await up('qualifications');
-    if (q.items.length) await up('HU.scroll', { selector: 'ul.qualification-items' });
-    return { ...q, info: q.items.length ? q.items.map((x) => `${x.label}: ${x.value} ${x.met ? '✓' : '❗'}`).join(' · ') : 'none listed' };
+    const q = await readQualifications();
+    const rows = q.absent ? [] : q.rows || [];
+    return { rows, info: rows.length ? rows.map((x) => `${x.text} ${x.unmet ? '❗' : '✓'}`).join(' · ') : 'none listed' };
   });
-  if (quals.unmet.length) return ['dropped', `qualification not met — ${quals.unmet.map((x) => `${x.label}: ${x.value}`).join('; ')}`];
+  const unmet = quals.rows.filter((x) => x.unmet);
+  if (unmet.length) return ['dropped', `qualification not met — ${unmet.map((x) => x.text).join('; ')}`];
 
   // Boost or no: who this client hired before (client spent < $10K). All new freelancers →
   // drop; every experienced one from India/Pakistan/Philippines → "Odd job." alert and pause.
@@ -974,20 +902,23 @@ async function applyJob(msg) {
   if (spent >= BOOST_SPENT_MAX) {
     await log(`Client spent ${job.client.totalSpent} — profiles not checked`);
   } else {
-    const links = (await up('historyFreelancers')).slice(0, BOOST_PROFILES_MAX);
-    await log(`Client spent ${job.client?.totalSpent || '$0'} — ${links.length} freelancer profile(s) to check`);
+    const h = await act('Read "Client\'s recent history"', async () => {
+      const x = await readHistoryNames();
+      const names = x.absent ? [] : (x.freelancers || []).slice(0, BOOST_PROFILES_MAX);
+      return { names, info: names.length ? names.map((f) => f.name).join(', ') : 'no freelancer names' };
+    });
+    await log(`Client spent ${job.client?.totalSpent || '$0'} — ${h.names.length} freelancer profile(s) to check`);
     const seen = [];
-    for (const f of links) {
+    for (const [i, f] of h.names.entries()) {
       try {
-        await act(`Open ${f.name}'s profile`, async () => {
-          const r = await retry(() => click({ text: f.name, exact: true }), 10000);
-          if (!r.ok) throw new Error(`${f.name} link not found`);
-          return r;
-        });
+        // Back on the job page the name sits where it was found before; look again to be sure.
+        const at = i === 0 ? f : ((await readHistoryNames()).freelancers || []).find((x) => x.name === f.name);
+        if (!at) throw new Error(`${f.name} not found again in the history`);
+        await act(`Open ${f.name}'s profile`, () => clickAt(at, f.name));
         seen.push(await step(`Read ${f.name}'s profile`, async () => {
-          const r = await retry(() => up('profile'), 15000, 500);
-          if (!r.ok) throw new Error(r.info);
-          return r;
+          const p = await readProfile();
+          const isNew = p.risingTalent || (p.totalJobs != null && p.totalJobs <= 5);
+          return { ...p, isNew, info: `${p.country || '?'} · ${p.totalJobs ?? '?'} jobs${p.risingTalent ? ' · Rising Talent' : ''} → ${isNew ? 'new' : 'experienced'}` };
         }));
       } catch (e) {
         if (e instanceof Stopped) throw e;
@@ -1019,19 +950,23 @@ async function applyJob(msg) {
 
   await log('— Bid');
   await act('Click "Apply now"', async () => {
-    const r = await retry(() => click({ text: 'Apply now', exact: true }), 15000);
-    if (!r.ok) throw new Error('Apply now button not found');
-    return r;
+    const t = await readJobTop();
+    return clickAt(t.applyNow, 'Apply now');
   });
-  await step('Wait for the proposal form', async () => {
-    const r = await retry(() => exists({ selector: '#step-rate, input[name="milestoneMode"]' }), 25000);
-    if (!r.ok) throw new Error('proposal form did not load');
-    return { info: 'loaded' };
+  // Give the proposal form time to load fully before the first look.
+  await step('Wait for the form to load', async () => {
+    await sleep(rand(2800, 3400));
+    return { info: '~3 s' };
   });
-  let form = await act('Read the Connects', async () => {
-    const f = await up('apply');
-    return { ...f, info: `requires ${f.connectsRequired}, ${f.connectsAfter} left after sending` };
+  const form = await act('Read the Connects', async () => {
+    const f = await readApplyTop();
+    if (f.screen !== 'apply_form') throw new Error(`the proposal form did not open (${f.screen})`);
+    return { ...f, info: `requires ${f.connectsRequired ?? '?'}, ${f.connectsAfter ?? '?'} left after sending${f.unmet?.length ? ' · yellow bar: ' + f.unmet.join('; ') : ''}` };
   });
+
+  // Yellow "You do not meet all the client's preferred qualifications" bar (e.g. "Earnings: At Least
+  // 10000") → drop before filling anything.
+  if (form.unmet?.length) return ['dropped', `qualification not met — ${form.unmet.join('; ')}`];
 
   // Connects left after sending: the form's "you'll have M Connects remaining" already has the
   // required N taken off (it equals the job page's "Available Connects" − N); fall back to that.
@@ -1047,43 +982,98 @@ async function applyJob(msg) {
     await log(`Connects: ${left ?? '?'} left after this one — limit stays ${CONNECTS_FLOOR} (Still bid)`);
   }
   // Can't be sent at all: stop before filling.
-  if (form.connectsWarning || (left != null && left < 0)) {
+  if (form.cannotAfford || (left != null && left < 0)) {
     await telegram([
       '⚠️ <b>Not enough Connects</b>',
       `Required: ${form.connectsRequired ?? '?'} · Available: ${job.connectsAvailable ?? '?'}`,
-      form.connectsWarning ? esc(form.connectsWarning) : '',
       `Job: <a href="${esc(url)}">${esc(b.title || job.title)}</a>`,
-    ].filter(Boolean));
+    ]);
     setStatus('paused', 'not enough Connects', 'noConnects');
     await log('Paused: not enough Connects. Top up, then press "Charged?".', 'error');
     return ['failed', `not enough Connects (requires ${form.connectsRequired}, available ${job.connectsAvailable})`];
   }
 
-  // Fill the form one field at a time.
-  const amount = b.budget?.amount;
-  if (form.jobType === 'hourly') {
-    if (amount != null) await act(`Set hourly rate $${amount}`, () => upOk('setField', '#step-rate', amount));
-    await act('Rate increase: Never', () => upOk('chooseOption', 'How often do you want a rate increase?', 'Never'));
-  } else if (form.jobType === 'fixed') {
-    await act('Choose "By project"', () => upOk('setFixedMode', 'project'));
-    if (amount != null) await act(`Set bid $${amount}`, () => upOk('setField', '#charged-amount-id', amount));
-    if (job.duration && form.hasDurationQuestion) await act(`Duration: ${job.duration}`, () => upOk('chooseOption', 'How long will this project take?', job.duration));
+  // Fill the form one field at a time, each found on the screen. The amount follows the form's
+  // type: hourly rate for an hourly job, fixed budget for a fixed-price one. None for that type →
+  // stop for a person rather than put in the other number.
+  const jobType = form.jobType || job.jobType;
+  const amounts = bidAmounts(b);
+  const amount = jobType === 'hourly' ? amounts.hourly : jobType === 'fixed' ? amounts.fixed : null;
+  await log(`Amount: ${jobType || '?'} job → ${amount != null ? '$' + amount : 'none sent'} (server: hourly ${amounts.hourly ?? '—'}, fixed ${amounts.fixed ?? '—'})`);
+  if (amount == null) {
+    await telegram(['📝 <b>No amount for this job type</b>', `The form is ${esc(jobType || 'unknown type')}; the server sent hourly ${amounts.hourly ?? '—'}, fixed ${amounts.fixed ?? '—'}.`, `Job: <a href="${esc(url)}">${esc(b.title || job.title)}</a>`]);
+    setStatus('paused', `no ${jobType || ''} amount from the server — fill it in, then Resume`);
+    return ['ready', `no ${jobType || ''} amount from the server (hourly ${amounts.hourly ?? '—'}, fixed ${amounts.fixed ?? '—'})`];
   }
-  if (b.proposal) await act('Put in the cover letter', () => upOk('fillTextarea', 0, b.proposal));
+  if (jobType === 'hourly') {
+    const t = await act('Read the Terms', async () => ({ ...(await readTermsHourly()), info: 'hourly' }));
+    if (amount != null) await act(`Set hourly rate $${amount}`, () => putAt(t.rateBox, 'Hourly rate', amount));
+    if (!/^never$/i.test(t.increaseValue || '')) await act('Rate increase: Never', () => chooseAt(t.increaseBox, 'How often do you want a rate increase?', 'Never'));
+  } else if (jobType === 'fixed') {
+    let t = await act('Read the Terms', async () => ({ ...(await readTermsFixed()), info: 'fixed price' }));
+    if (!t.byProjectChosen) {
+      await act('Choose "By project"', () => clickAt(t.byProject, 'By project'));
+      t = await readTermsFixed();
+    }
+    if (amount != null) await act(`Set bid $${amount}`, () => putAt(t.bidBox, 'Bid', amount));
+    const d = await readDuration();
+    if (!d.absent && d.durationBox && form.duration) await act(`Duration: ${form.duration}`, () => chooseAt(d.durationBox, 'How long will this project take?', form.duration));
+  }
+  const problems = [];
+  if (b.proposal) {
+    await act('Put in the cover letter', async () => {
+      const x = await readTextBox(0);
+      if (x.absent || !x.box) throw new Error('Cover Letter box not found');
+      return typeAt(x.box, 'Cover letter', b.proposal);
+    });
+  } else problems.push('no cover letter in the message');
   const answers = (b.screening_answers || []).map((x) => (typeof x === 'string' ? x : x.answer || x.text || ''));
+  const questions = (b.screening_answers || []).map((x) => (typeof x === 'string' ? null : x.question || null));
+  // Boxes found on the form: when they run out, the server sent more answers than the job has
+  // questions — the rest are skipped (the check below still looks for an empty question box).
+  let boxes = 1;
   for (const [i, text] of answers.entries()) {
-    if (text) await act(`Answer question ${i + 1}`, () => upOk('fillTextarea', i + 1, text));
+    const x = await act(`Find question ${i + 1}`, async () => {
+      const r = await readTextBox(i + 1, questions[i]);
+      return { ...r, info: r.absent ? 'not on the form' : r.label || 'found' };
+    });
+    if (x.absent || !x.box) {
+      // The server's question isn't on the form: say so (a person checks it) and skip the rest.
+      await log(`Question ${i + 1}${questions[i] ? ' "' + questions[i].slice(0, 60) + '"' : ''}: not found on the form — ${answers.length - i} answer(s) not put in`, 'error');
+      if (questions[i]) problems.push(`question ${i + 1} not found on the form ("${questions[i].slice(0, 50)}")`);
+      break;
+    }
+    boxes = i + 2;
+    if (text) await act(`Answer question ${i + 1}`, () => typeAt(x.box, `Answer ${i + 1}${x.label ? ' (' + x.label.slice(0, 40) + ')' : ''}`, text));
+    else problems.push(`no answer from the server for question ${i + 1}`);
   }
-  form = await act('Check the filled form', async () => {
-    const f = await up('apply');
-    return { ...f, info: `${f.jobType}, ${f.hourlyRate || f.bid}, cover letter ${f.textareas[0]?.filled || 0} chars` };
+
+  // Check before sending: amounts and choices read back from the screen, and no question left empty.
+  const check = await act('Check the filled form', async () => {
+    const c = {};
+    if (jobType === 'hourly') {
+      const t = await readTermsHourly();
+      Object.assign(c, { amount: t.rateValue, increase: t.increaseValue });
+    } else if (jobType === 'fixed') {
+      const t = await readTermsFixed();
+      const d = await readDuration();
+      Object.assign(c, { amount: t.bidValue, byProject: t.byProjectChosen, duration: d.absent ? null : d.durationValue, hasDuration: !d.absent });
+    }
+    const extra = await readTextBox(boxes);
+    c.unanswered = !extra.absent && !extra.filled ? extra.label || `question ${boxes}` : null;
+    return { ...c, info: `${jobType}, ${c.amount || '?'}${c.unanswered ? ' · unanswered: ' + c.unanswered : ''}` };
   });
+  if (!/^\$?\s*[1-9]/.test(check.amount || '')) problems.push(`${jobType === 'fixed' ? 'bid' : 'hourly rate'} is ${check.amount || 'empty'}`);
+  if (jobType === 'hourly' && !/^never$/i.test(check.increase || '')) problems.push(`rate increase is "${check.increase}"`);
+  if (jobType === 'fixed' && !check.byProject) problems.push('"By project" not chosen');
+  if (jobType === 'fixed' && check.hasDuration && /^select/i.test(check.duration || 'Select')) problems.push('duration not chosen');
+  if (check.unanswered) problems.push(`screening question unanswered: ${check.unanswered}`);
 
   // Boost section: no section or top bid > 300 → no boost; 200–300 → right after sending;
   // under 200 → the boost timeset time. A time changed by hand in the Queue is kept.
-  await step('Read the boost section', async () => {
-    const bx = form.boost || {};
-    const top = bx.topBids?.find((x) => x.rank === 1)?.connects ?? (bx.topBids?.length ? Math.max(...bx.topBids.map((x) => x.connects)) : bx.firstPlaceBid);
+  await act('Read the boost section', async () => {
+    const bx = await readBoostSection();
+    const top = bx.absent ? null : bx.topBid;
     const it = (await inbox()).find((m) => m.seq === msg.seq);
     const topText = top == null ? 'no boost section' : `top boost ${top} Connects`;
     if (it?.boost?.edited) return { info: `${topText} — keeping your ${it.boost.at ? 'time ' + jstText(it.boost.at) + ' JST' : 'no boost'} (set by hand)` };
@@ -1099,15 +1089,6 @@ async function applyJob(msg) {
     return { info: `${topText} → boost timeset stands${it?.boost?.at ? ': ' + jstText(it.boost.at) + ' JST' : ''}` };
   });
 
-  // Check before sending: amounts, cover letter, every screening question answered, rate increase.
-  const problems = [];
-  if (!form.textareas[0] || form.textareas[0].filled < 50) problems.push('cover letter empty');
-  const unanswered = form.textareas.slice(1).filter((t) => !t.filled).map((t) => t.label);
-  if (unanswered.length) problems.push(`${unanswered.length} screening question(s) unanswered`);
-  if (form.jobType === 'hourly' && !/^\$[1-9]/.test(form.hourlyRate || '')) problems.push(`hourly rate is ${form.hourlyRate}`);
-  if (form.jobType === 'hourly' && form.rateIncrease !== 'Never') problems.push(`rate increase is "${form.rateIncrease}"`);
-  if (form.jobType === 'fixed' && !/^\$[1-9]/.test(form.bid || '')) problems.push(`bid is ${form.bid}`);
-  if (form.jobType === 'fixed' && form.hasDurationQuestion && /^Select/.test(form.duration || 'Select')) problems.push('duration not chosen');
   if (problems.length) {
     await telegram(['📝 <b>Proposal needs attention</b>', esc(problems.join('; ')), `Job: <a href="${esc(url)}">${esc(b.title || job.title)}</a>`]);
     setStatus('paused', 'proposal needs attention');
@@ -1116,27 +1097,25 @@ async function applyJob(msg) {
 
   if (!S.autoSend) {
     setStatus('paused', 'proposal ready — review and send');
-    return ['ready', `filled (${form.jobType}, ${form.hourlyRate || form.bid}); auto-send is off — waiting for review`];
+    return ['ready', `filled (${jobType}, ${check.amount}); auto-send is off — waiting for review`];
   }
 
+  const sendBtn = await act('Find the Send button', async () => ({ ...(await readSendButton()), info: 'found' }));
   await think();
-  await step(`Click "${form.sendButton}"`, async () => {
-    const r = await click({ text: 'Send for', confirm: true });
-    if (!r.ok) throw new Error(r.info);
-    return r;
+  await step(`Click "${sendBtn.label || 'Send'}"`, () => clickAt(sendBtn.send, sendBtn.label || 'Send', true));
+  // Fixed price: "3 things you need to know" → Yes, I understand → Continue (in confirmSend).
+  const sent = await step('Confirm the send', async () => {
+    const r = await confirmSend();
+    return { ...r, info: r.sent ? 'the form closed' : r.error };
   });
-  const sent = await retry(async () => {
-    const t = await linkedTab();
-    return { ok: !/\/apply\/?/.test(new URL(t.url).pathname) };
-  }, 20000, 1000);
-  if (!sent.ok) {
+  if (!sent.sent) {
     const tab = await linkedTab();
     await postBridge('/image', { id: 'send-check-' + msg.seq, image: await screenshot(), url: tab.url });
-    await telegram(['❓ <b>Send not confirmed</b>', 'Still on the proposal form after clicking Send.', `Job: <a href="${esc(url)}">${esc(b.title || job.title)}</a>`]);
+    await telegram(['❓ <b>Send not confirmed</b>', esc(sent.error), `Job: <a href="${esc(url)}">${esc(b.title || job.title)}</a>`]);
     setStatus('paused', 'send not confirmed');
-    return ['failed', 'clicked Send but the form did not close'];
+    return ['failed', `clicked Send but it did not go through: ${sent.error}`];
   }
-  const note = `sent for ${form.connectsRequired} Connects at ${form.hourlyRate || form.bid}`;
+  const note = `sent for ${form.connectsRequired} Connects at ${check.amount}`;
   const after = new URL((await linkedTab()).url);
   const boostNow = (await inbox()).find((m) => m.seq === msg.seq)?.boost;
   if (boostNow?.afterSend) boostNow.at = new Date().toISOString();
@@ -1433,9 +1412,15 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         break;
       case 'refreshHistory': {
         if (S.status === 'running') throw new Error('A run is in progress — pause or stop it first, then refresh.');
-        await log('History: reading Upwork proposals…');
-        const n = await mergeHistory(await collectAllProposals(async () => {}));
-        await log(`History: ${n} proposals`);
+        if (S.linkedTabId == null) throw new Error('Link the Upwork tab first.');
+        await log('History: reading Upwork proposals from the screen…');
+        manual++;
+        try {
+          const n = await mergeHistory(await collectAllProposals());
+          await log(`History: ${n} proposals`);
+        } finally {
+          manual--;
+        }
         break;
       }
       case 'lowConnects':
@@ -1592,3 +1577,6 @@ chrome.alarms.onAlarm.addListener(async () => {
   const beat = (await chrome.storage.local.get('regHeartbeat')).regHeartbeat || 0;
   if (['requesting', 'pending', 'waiting_channel', 'ready'].includes(R.state) && Date.now() - beat > 45000) startRegLoop();
 });
+
+// Screen reading: shot / see / lookAt / clickAt and the Upwork page readers.
+importScripts('screen.js');

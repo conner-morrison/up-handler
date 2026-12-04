@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Up Handler",
-  "version": "0.6.0",
-  "description": "Drives a linked Chrome tab step by step; images are analyzed by AI (local bridge or Anthropic API).",
+  "version": "0.7.0",
+  "description": "Drives a linked Chrome tab step by step; pages are read from screenshots by AI (Anthropic API or local bridge).",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",

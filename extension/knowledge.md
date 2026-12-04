@@ -1,8 +1,8 @@
 # Upwork knowledge for Up Handler
 
 You analyze screenshots of Upwork pages for a browser extension that drives the user's own
-logged-in Chrome tab. Answer concisely and concretely. When asked where something is, name
-the visible label of the element.
+logged-in Chrome tab. Everything the extension knows about a page comes from these screenshots,
+and it clicks where you say things are, so read carefully and give exact positions.
 
 ## Pages
 
@@ -20,15 +20,17 @@ the visible label of the element.
   zone; the client's UTC offset = their clock − UTC now (rounded to 15 min). Precision is the unit
   of the "ago" text (Upwork rounds down: "5 hours ago" = 5–6 h).
 - Activity on this job rows: Bid range, Proposals (N), Invites (N), Interviews (N), Offers (N),
-  Hires (N). Proposals, Invites and Offers have a down-arrow toggle (button
-  data-test="proposals-insights-v2-job-activity-section-toggle", data-ev-label proposals|invites|offers).
+  Hires (N). Proposals, Invites and Offers have a small down-arrow (chevron) toggle at the right
+  end of their row; clicking it opens details under the row.
   Opened Proposals: "<n> unopened / <n> opened / <n> shortlisted / <n> archived" + applicant stats.
   Opened Invites: "Sent:n Pending:n Accepted:n Declined:n".
 - Drop rules (user's): shortlisted > 0 → drop; interviews > 0 and invites = 0 → drop;
   interviews > 0 and interviews > accepted invites → drop.
 - "Preferred qualifications" (below Skills): rows like "Location: New Jersey, New York, Pennsylvania".
-  A red "!" after a row (title "You do not meet this qualification") = the user's profile doesn't
-  meet it. At least one red "!" → drop. This is the last check of bid or no bid.
+  A small red circle with "!" right after a row = the user's profile doesn't meet it. At least one red "!" → drop. This is the last check of bid or no bid.
+- Apply form: a yellow bar at the top, "You do not meet all the client's preferred qualifications …
+  does not meet the following criteria:" with rows like "Earnings: At Least 10000" → drop the job
+  (read with the Connects, before anything is filled).
 
 ### Private job — same URL, "Access denied" page
 Instead of the post, Upwork shows "Access denied — This job is private. Only freelancers invited
@@ -54,17 +56,23 @@ check back on and resumes). "Can't be afforded" before filling also pauses with 
 Terms, fixed-price:
 - Radio "By milestone" (default; rows Description / Due date / Amount, "+ Add milestone")
   or **"By project"** (user's rule: always choose By project). By project shows
-  "What is the full amount you'd like to bid for this job?" with **Bid** (`#charged-amount-id`),
-  read-only fee, You'll Receive (`#earned-amount-id`).
+  "What is the full amount you'd like to bid for this job?" with a **Bid** box, a read-only fee
+  and You'll Receive.
 - Duration dropdown "Select a duration".
 
 Terms, hourly:
 - No radio. "What is the rate you'd like to bid for this job?": **Hourly rate**
-  (`#step-rate`, pre-filled with the profile rate), fee 10–15% (read-only), You'll receive
-  (`#receive-step-rate`), "Schedule a rate increase": "How often do you want a rate increase?"
+  box (pre-filled with the profile rate), fee 10–15% (read-only), You'll receive,
+  "Schedule a rate increase": "How often do you want a rate increase?"
   (Never | Every 3 months | Every 6 months | Every 12 months) — user's rule: always **Never**
   before sending — and "How much of an increase do you want?" (5% | 10% | 15% | Custom).
 - No duration question.
+
+After clicking **Send for N Connects** on a fixed-price form, a dialog "3 things you need to know"
+opens (Dispute Assistance, funds released on approval, mediation) with a checkbox
+"Yes, I understand." and Cancel / **Continue** (grey until the box is ticked) → tick it, then
+Continue. A red bar "Please fix the errors below" at the top instead means Upwork refused the
+proposal (the error is shown next to the field).
 
 ### Proposals list — `/nx/proposals/` ("Proposals and offers")
 Tabs Active | Referrals | Archived → Offers (N) → Invites from clients (N) →
@@ -80,8 +88,8 @@ Boost, Cover letter. Right: status ("Your proposal hasn't been opened yet." etc.
 **Edit proposal** / **Withdraw proposal**, "Some editing is closed because it's been more than
 6 hours", About the client, Activity on this job (incl. unopened/opened/shortlisted/archived
 counts, Last viewed by client).
-Edit mode (same URL): buttons become **Save** / **Cancel**; only rate (`#step-rate`,
-`#receive-step-rate`) and boost (`#set-bid-button`) stay editable; cover letter locks after 6 h;
+Edit mode (same URL): buttons become **Save** / **Cancel**; only the rate and the boost bid
+stay editable; cover letter locks after 6 h;
 "Required for proposal" is 0 Connects (already paid).
 
 ## Applying from channel messages
@@ -124,9 +132,10 @@ Each message goes through four stages, named by the user:
    to History once sent). Top bid 200–300 → boost right after sending (alert at once). Under 200 →
    the boost timeset time stands. A time set by hand in the Queue is the real boost time (cleared by hand = no boost); no rule overrides it.
 
-Flow per message: open job → Apply now → wait for form → Connects check → fill (hourly: rate =
-budget.amount, rate increase Never; fixed: By project, bid = budget.amount, duration from the job
-page) → cover letter = proposal, answers in order → verify → Send only with auto-send on.
+Flow per message: open job → Apply now → wait for form → Connects check → fill. The server sends
+both an hourly rate and a fixed budget per job; the form's type decides which goes in (hourly: rate
+= the hourly rate, rate increase Never; fixed: By project, bid = the fixed budget, duration from
+Job details). No amount for the form's type → pause for a person, never the other number → cover letter = proposal, answers in order → verify → Send only with auto-send on.
 Text boxes are plain text: `**bold**` in a proposal is converted to Unicode sans-serif bold
 letters (𝗹𝗶𝗸𝗲 𝘁𝗵𝗶𝘀) before it is put in, so it shows bold instead of with asterisks.
 
